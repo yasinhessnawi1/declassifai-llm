@@ -642,6 +642,7 @@ class HFBackend(GenerationBackend):
     def __init__(
         self, model_repo_id: str, device: str = "cuda", dtype: str = "float16",
         attn_implementation: str = "sdpa", load_in_4bit: bool = False,
+        gpu_fraction: Optional[float] = None,
     ) -> None:
         """Load the tokenizer and model.
 
@@ -655,9 +656,17 @@ class HFBackend(GenerationBackend):
                 The fp16 9B model holds 18 GB of weights alone and peaks near 29 GB,
                 so it can never share the V100 with the relabeller and the image
                 team's training; 4-bit brings it to roughly a third of that.
+            gpu_fraction: Cap this process at this share of the card's memory
+                (`torch.cuda.set_per_process_memory_fraction`), so the generator
+                can share the one V100 with the relabeller without growing into
+                its memory. An allocation past the cap raises OutOfMemoryError,
+                which `generate` answers by splitting the batch.
         """
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        if gpu_fraction and device.startswith("cuda"):
+            torch.cuda.set_per_process_memory_fraction(gpu_fraction)
 
         torch_dtype = getattr(torch, dtype)
         self.tokenizer = AutoTokenizer.from_pretrained(model_repo_id)
@@ -712,6 +721,35 @@ class HFBackend(GenerationBackend):
         self, prompts: List[str], *, max_new_tokens: int = 900,
         temperature: float = 0.9, seed: Optional[int] = None,
     ) -> List[str]:
+        """Generate one completion per prompt, halving the batch on CUDA OOM.
+
+        Sharing the card under a memory cap means a batch of long sectioned prompts can
+        exceed the cap where a smaller one fits; the batch is split and each half retried,
+        down to a single prompt, which re-raises.
+        """
+        import torch
+
+        try:
+            return self._generate_batch(prompts, max_new_tokens=max_new_tokens,
+                                        temperature=temperature, seed=seed)
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            if len(prompts) == 1:
+                raise
+            self.oom_splits = getattr(self, "oom_splits", 0) + 1
+            mid = len(prompts) // 2
+            first = self.generate(prompts[:mid], max_new_tokens=max_new_tokens,
+                                  temperature=temperature, seed=seed)
+            finished = list(self.last_finished)
+            second = self.generate(prompts[mid:], max_new_tokens=max_new_tokens,
+                                   temperature=temperature, seed=None if seed is None else seed + mid)
+            self.last_finished = finished + list(self.last_finished)
+            return first + second
+
+    def _generate_batch(
+        self, prompts: List[str], *, max_new_tokens: int, temperature: float,
+        seed: Optional[int],
+    ) -> List[str]:
         import torch
 
         if seed is not None:
@@ -756,13 +794,15 @@ class HFBackend(GenerationBackend):
         return self.tokenizer.batch_decode(generated, skip_special_tokens=True)
 
 
-def build_backend(name: str, model: Optional[str] = None, load_in_4bit: bool = False) -> GenerationBackend:
+def build_backend(name: str, model: Optional[str] = None, load_in_4bit: bool = False,
+                  gpu_fraction: Optional[float] = None) -> GenerationBackend:
     """Construct a backend by name.
 
     Args:
         name: "mock" or "hf".
         model: Required Hugging Face repo id when `name == "hf"`.
         load_in_4bit: For "hf", load the weights in bitsandbytes NF4.
+        gpu_fraction: For "hf", cap the process at this share of GPU memory.
 
     Returns:
         A `GenerationBackend` instance.
@@ -772,5 +812,5 @@ def build_backend(name: str, model: Optional[str] = None, load_in_4bit: bool = F
     if name == "hf":
         if not model:
             raise ValueError("--backend hf requires --model <repo_id>")
-        return HFBackend(model, load_in_4bit=load_in_4bit)
+        return HFBackend(model, load_in_4bit=load_in_4bit, gpu_fraction=gpu_fraction)
     raise ValueError(f"unknown backend: {name}")

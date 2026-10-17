@@ -5006,7 +5006,7 @@ def rebuild_cross_doc_state(
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Arguments that change where or how a run is operated but not which documents it produces.
-OPERATIONAL_ARGS = {"out", "resume", "resume_force", "report_only", "status", "stop_file",
+OPERATIONAL_ARGS = {"out", "gpu_fraction", "resume", "resume_force", "report_only", "status", "stop_file",
                     "yield_when_gpu_busy", "sample_dump_n", "gold_sample_glob", "types_config"}
 EPHEMERAL_ARGS = {"resume", "resume_force", "report_only", "status"}
 
@@ -5038,6 +5038,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--backend", choices=["mock", "hf"], default="mock")
     parser.add_argument("--model", help="HF repo id, required for --backend hf")
+    parser.add_argument("--gpu-fraction", type=float, default=None,
+                        help="cap this process at this share of GPU memory, to share the card; "
+                             "a batch that hits the cap is split and retried")
     parser.add_argument("--load-in-4bit", action="store_true",
                         help="load the hf model in bitsandbytes NF4 (fp16 compute) to fit beside other GPU jobs")
     parser.add_argument("--n", type=int, default=50)
@@ -5613,7 +5616,8 @@ def run_windows(args: argparse.Namespace, ctx: RunContext, plans: List[DocPlan],
         start, end = spans[position]
         if backend is None:
             loading = time.time()
-            backend = build_backend(args.backend, args.model, load_in_4bit=args.load_in_4bit)
+            backend = build_backend(args.backend, args.model, load_in_4bit=args.load_in_4bit,
+                                    gpu_fraction=args.gpu_fraction)
             controller.own_gpu_mb = backend.gpu_memory_mb
             manifest["progress"]["model_load_seconds"] = round(time.time() - loading, 1)
         replay = any(k in done for k in range(start, end))
