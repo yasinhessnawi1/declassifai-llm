@@ -90,7 +90,9 @@ def main():
     for pat in ("data/gold_v2/*.jsonl", "data/slice_v2/*.jsonl", "data/gold2_v2/*.jsonl", "data/slice2_v2/*.jsonl"):
         for p in glob.glob(os.path.join(ROOT, pat)):
             for l in open(p, encoding="utf-8"):
-                held.add(hashlib.md5(json.loads(l)["text_input"].encode()).hexdigest())
+                text = json.loads(l).get("text_input")  # post-edit logs carry no text
+                if text:
+                    held.add(hashlib.md5(text.encode()).hexdigest())
 
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     done = set()

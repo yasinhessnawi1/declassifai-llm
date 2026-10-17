@@ -29,7 +29,8 @@ held = set()
 for pat in ("data/gold_v2/*.jsonl", "data/slice_v2/*.jsonl", "data/gold2_v2/*.jsonl", "data/slice2_v2/*.jsonl"):
     for p in glob.glob(pat):
         for l in open(p, encoding="utf-8"):
-            held.add(hashlib.md5(json.loads(l)["text_input"].encode()).hexdigest())
+            t = json.loads(l).get("text_input")
+            if t: held.add(hashlib.md5(t.encode()).hexdigest())
 done = {json.loads(l)["digest"] for l in open("data/corpus_v2_teacher/labels.jsonl") if l.strip()}
 n = 0
 with open(os.path.join(B, "docs.jsonl"), "w", encoding="utf-8") as f:
