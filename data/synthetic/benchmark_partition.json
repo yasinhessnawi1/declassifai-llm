@@ -134,7 +134,10 @@
    "utestående gjeld på over 700 000 NOK"
   ],
   "GENETIC_DATA": [
+   "arveleg BRCA2-mutasjon",
+   "arvelig form for hemokromatose",
    "auka genetisk risiko for brystkreft",
+   "bærer av genvarianten for cystisk fibrose",
    "genetisk disposisjon for Huntingtons sykdom"
   ],
   "HEALTH": [
@@ -680,9 +683,9 @@
  },
  "counts": {
   "clause_texts": {
-   "total": 665,
-   "benchmark": 172,
-   "share": 0.259
+   "total": 679,
+   "benchmark": 175,
+   "share": 0.258
   },
   "negative_texts": {
    "total": 296,
@@ -1090,11 +1093,22 @@
    "ubetalt husleige på 28 000 NOK"
   ],
   "GENETIC_DATA": [
+   "anlegg for Huntingtons sjukdom",
+   "anlegg for Huntingtons sykdom",
+   "arveleg kolesterolsjukdom påvist ved gentest",
+   "arvelig BRCA2-mutasjon",
+   "arvelig kolesterolsykdom påvist ved gentest",
    "berar av ein arveleg sjukdom",
+   "berar av genvarianten for cystisk fibrose",
    "bærer av en arvelig sykdom",
    "farskap",
+   "farskap fastslått ved DNA-analyse",
    "genetisk bærerstatus for en arvelig sykdom",
    "genetisk disposisjon for Huntingtons sjukdom",
+   "genetisk disposisjon for tidleg debuterande Alzheimers sjukdom",
+   "genetisk disposisjon for tidlig debuterende Alzheimers sykdom",
+   "slektskap bekreftet ved DNA-analyse av søker og referanseperson",
+   "slektskap stadfesta ved DNA-analyse av søkjar og referanseperson",
    "økt genetisk risiko for brystkreft"
   ],
   "HEALTH": [
@@ -1175,6 +1189,13 @@
    "texts": 3,
    "benchmark": 0,
    "train": 3
+  },
+  "genetic_v9": {
+   "salt": "gendoc-clauses-batch-v1",
+   "ratio": 0.25,
+   "texts": 14,
+   "benchmark": 3,
+   "train": 11
   }
  }
 }

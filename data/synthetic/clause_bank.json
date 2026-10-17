@@ -7910,6 +7910,173 @@
           "gp_referral"
         ],
         "origin": "spec_v8"
+      },
+      {
+        "text": "bærer av genvarianten for cystisk fibrose",
+        "form": "nb",
+        "subject": "person",
+        "difficulty": "medium",
+        "note": null,
+        "genres": [
+          "gp_referral"
+        ],
+        "origin": "genetic_v9"
+      },
+      {
+        "text": "arvelig BRCA2-mutasjon",
+        "form": "nb",
+        "subject": "person",
+        "difficulty": "medium",
+        "note": null,
+        "genres": [
+          "gp_referral"
+        ],
+        "origin": "genetic_v9"
+      },
+      {
+        "text": "anlegg for Huntingtons sykdom",
+        "form": "nb",
+        "subject": "person",
+        "difficulty": "medium",
+        "note": null,
+        "genres": [
+          "gp_referral"
+        ],
+        "origin": "genetic_v9"
+      },
+      {
+        "text": "arvelig kolesterolsykdom påvist ved gentest",
+        "form": "nb",
+        "subject": "person",
+        "difficulty": "hard",
+        "note": null,
+        "genres": [
+          "gp_referral"
+        ],
+        "origin": "genetic_v9"
+      },
+      {
+        "text": "genetisk disposisjon for tidlig debuterende Alzheimers sykdom",
+        "form": "nb",
+        "subject": "person",
+        "difficulty": "hard",
+        "note": null,
+        "genres": [
+          "gp_referral"
+        ],
+        "origin": "genetic_v9"
+      },
+      {
+        "text": "arvelig form for hemokromatose",
+        "form": "nb",
+        "subject": "person",
+        "difficulty": "medium",
+        "note": null,
+        "genres": [
+          "gp_referral"
+        ],
+        "origin": "genetic_v9"
+      },
+      {
+        "text": "slektskap bekreftet ved DNA-analyse av søker og referanseperson",
+        "form": "nb",
+        "subject": "person",
+        "difficulty": "hard",
+        "note": null,
+        "genres": [
+          "udi_decision"
+        ],
+        "origin": "genetic_v9"
+      },
+      {
+        "text": "farskap fastslått ved DNA-analyse",
+        "form": "nb",
+        "subject": "person",
+        "difficulty": "medium",
+        "note": null,
+        "genres": [
+          "nav_decision",
+          "udi_decision"
+        ],
+        "origin": "genetic_v9"
+      },
+      {
+        "text": "berar av genvarianten for cystisk fibrose",
+        "form": "nn",
+        "subject": "person",
+        "difficulty": "medium",
+        "note": null,
+        "genres": [
+          "gp_referral"
+        ],
+        "origin": "genetic_v9"
+      },
+      {
+        "text": "arveleg BRCA2-mutasjon",
+        "form": "nn",
+        "subject": "person",
+        "difficulty": "medium",
+        "note": null,
+        "genres": [
+          "gp_referral"
+        ],
+        "origin": "genetic_v9"
+      },
+      {
+        "text": "anlegg for Huntingtons sjukdom",
+        "form": "nn",
+        "subject": "person",
+        "difficulty": "medium",
+        "note": null,
+        "genres": [
+          "gp_referral"
+        ],
+        "origin": "genetic_v9"
+      },
+      {
+        "text": "arveleg kolesterolsjukdom påvist ved gentest",
+        "form": "nn",
+        "subject": "person",
+        "difficulty": "hard",
+        "note": null,
+        "genres": [
+          "gp_referral"
+        ],
+        "origin": "genetic_v9"
+      },
+      {
+        "text": "genetisk disposisjon for tidleg debuterande Alzheimers sjukdom",
+        "form": "nn",
+        "subject": "person",
+        "difficulty": "hard",
+        "note": null,
+        "genres": [
+          "gp_referral"
+        ],
+        "origin": "genetic_v9"
+      },
+      {
+        "text": "slektskap stadfesta ved DNA-analyse av søkjar og referanseperson",
+        "form": "nn",
+        "subject": "person",
+        "difficulty": "hard",
+        "note": null,
+        "genres": [
+          "udi_decision"
+        ],
+        "origin": "genetic_v9"
+      },
+      {
+        "text": "farskap fastslått ved DNA-analyse",
+        "form": "nn",
+        "subject": "person",
+        "difficulty": "medium",
+        "note": null,
+        "genres": [
+          "nav_decision",
+          "udi_decision"
+        ],
+        "origin": "genetic_v9"
       }
     ],
     "IMMIGRATION_STATUS": [
