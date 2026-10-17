@@ -58,3 +58,5 @@ data/gold/candidates.jsonl
 
 # teacher pseudo-labels of the corpus (contains personal data)
 data/corpus_v2_teacher/
+data/kaggle_relabel/
+data/kaggle_upload/
