@@ -3768,6 +3768,8 @@ def run_generation(
         finished_flags = getattr(backend, "last_finished", None) or [True] * len(texts)
         stats["generate_calls"] += 1
         stats[f"{kind}_jobs"] += len(jobs)
+        stats["oom_batch_splits"] = getattr(backend, "oom_splits", 0)
+        stats["oom_single_prompt_failures"] = getattr(backend, "oom_failures", 0)
         if kind == "audit":
             stats["audit_seconds"] += elapsed
 
@@ -3780,6 +3782,13 @@ def run_generation(
                 st.audit_seconds += share
                 st.audit_calls += 1
                 document = st.result["text"]
+                if not text.strip() and not finished:
+                    # An audit that produced nothing (the backend returns "" when a single
+                    # prompt cannot fit under the shared card's memory cap) is not a clean
+                    # audit; accepting it would let unaudited documents through.
+                    stats["audit_oom"] = stats.get("audit_oom", 0) + 1
+                    _retry_or_give_up(st, "audit_did_not_run")
+                    continue
                 pairs = audit.parse_audit_reply(text)
                 findings = audit.filter_audit_findings(
                     document, _covered_spans(st), pairs, exempt_spans=_exempt_spans(st))

@@ -662,6 +662,11 @@ class HFBackend(GenerationBackend):
                 its memory. An allocation past the cap raises OutOfMemoryError,
                 which `generate` answers by splitting the batch.
         """
+        import os
+        # A capped process loses usable memory to fragmentation (the shared-card test
+        # failed with 1.2 GB reserved but unallocated); expandable segments recover it.
+        # Must be set before the first CUDA allocation.
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -735,7 +740,12 @@ class HFBackend(GenerationBackend):
         except torch.cuda.OutOfMemoryError:
             torch.cuda.empty_cache()
             if len(prompts) == 1:
-                raise
+                # One prompt that does not fit under the cap must not kill a multi-day run:
+                # it comes back empty and unfinished, so the gates read it as a truncated
+                # generation and the document is retried or discarded like any other.
+                self.oom_failures = getattr(self, "oom_failures", 0) + 1
+                self.last_finished = [False]
+                return [""]
             self.oom_splits = getattr(self, "oom_splits", 0) + 1
             mid = len(prompts) // 2
             first = self.generate(prompts[:mid], max_new_tokens=max_new_tokens,
