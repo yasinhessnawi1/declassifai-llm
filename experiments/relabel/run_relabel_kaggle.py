@@ -56,8 +56,10 @@ for pat in [args.out] + args.prior:
                     pass  # a line cut off by a session ending mid-write
 i_shard, n_shard = map(int, args.shard.split("/"))
 todo = [r for r in (json.loads(l) for l in open(os.path.join(args.input, "docs.jsonl"), encoding="utf-8"))
-        if r["digest"] not in done and int(r["digest"], 16) % n_shard == i_shard]
-todo.sort(key=lambda r: len(r["text_input"]))
+        if r["digest"] not in done]
+todo.sort(key=lambda r: (len(r["text_input"]), r["digest"]))
+# interleave by position, not digest, so every GPU gets an equal share of short and long documents
+todo = todo[i_shard::n_shard]
 print(f"[shard {args.shard}] {len(done)} already labelled overall, {len(todo)} to go", flush=True)
 
 q = meta["quant"]
