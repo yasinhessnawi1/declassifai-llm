@@ -170,6 +170,13 @@ CASES: Dict[int, Tuple[str, Optional[str]]] = {
     60: ("near_miss_only_invented_date", "G7_unplanned_pii"),
     61: ("role_word_unplanned_person_labelled", None),
     62: ("role_word_unplanned_person_generic", "G7_unplanned_pii"),
+    # An inflected planted role word: relabelled when every occurrence is beside the name, rejected
+    # when it is mixed with the bare word (G14), anaphoric or joined with a compound. The last two
+    # have no bare word left, so G2 refuses them before G14 is reached; the relabelling never fires.
+    63: ("role_word_inflected_relabelled", None),
+    64: ("role_word_inflected_mixed", "G14_roles"),
+    65: ("role_word_inflected_anaphoric", "G2_verbatim"),
+    66: ("role_word_inflected_compound", "G2_verbatim"),
 }
 
 # Cases that plan hard negatives, as the benchmark does. They need a plan with
@@ -183,7 +190,9 @@ _NEAR_MISS_CASES = {59, 60}
 # The role-word cases, which need a document with a professional in its cast: a dense document of a
 # genre whose cast holds one. idx -> (genre, form).
 _ROLE_CASES = {55: ("gp_referral", "nb"), 56: ("gp_referral", "nb"), 57: ("gp_referral", "nb"),
-               58: ("gp_referral", "nn"), 61: ("gp_referral", "nb"), 62: ("gp_referral", "nb")}
+               58: ("gp_referral", "nn"), 61: ("gp_referral", "nb"), 62: ("gp_referral", "nb"),
+               63: ("gp_referral", "nb"), 64: ("gp_referral", "nb"), 65: ("gp_referral", "nb"),
+               66: ("gp_referral", "nb")}
 
 # Cases that plan several instances of a type: idx -> (instances, profile, length band, type target, art9 cap, form).
 _MULTI_CASES = {
@@ -213,7 +222,8 @@ _GENRE_FOR = {
     52: "police_report", 53: "police_report", 54: "police_report",
     55: "gp_referral", 56: "gp_referral", 57: "gp_referral", 58: "gp_referral",
     59: "guidance_note", 60: "anonymised_case_summary",
-    61: "gp_referral", 62: "gp_referral",
+    61: "gp_referral", 62: "gp_referral", 63: "gp_referral", 64: "gp_referral", 65: "gp_referral",
+    66: "gp_referral",
 }
 
 # Types a case forces into its record so the injection has a planned value to work on.
@@ -278,6 +288,28 @@ class InjectingMock(MockBackend):
             finished.append(ok)
         self.last_finished = finished
         return outputs
+
+    @staticmethod
+    def _inflect_roles(name: str, text: str, prompt: str) -> str:
+        """Rewrite every whole-word use of the planted role words to the definite form the model likes.
+
+        The bare occurrences are all beside the person's name in a mock text, so the result is the
+        pure-inflected document ("legen Oda Rørvik") that the relabelling accepts. The variants add
+        the one thing that makes it mixed, anaphoric or a compound.
+        """
+        word, person = _roles(prompt)[0]
+        suffix = "n" if word.endswith("e") else "en"
+        inflected = word + suffix
+        bare = re.compile(r"(?<![A-Za-zÆØÅæøå])(" + re.escape(word) + r")(?![A-Za-zÆØÅæøå])", re.IGNORECASE)
+        text = bare.sub(lambda m: m.group(1) + suffix, text)
+        if name == "role_word_inflected_mixed":
+            # The bare word comes back beside the name next to the inflected one.
+            return text + f" Senere bekreftet {word} {person} dette."
+        if name == "role_word_inflected_anaphoric":
+            return text + f" Senere mente {inflected} at det var ugrunnet."
+        if name == "role_word_inflected_compound":
+            return text + f" Henvendelser rettes til {word}kontoret."
+        return text
 
     def _inject(self, idx: int, text: str, prompt: str) -> Tuple[str, bool]:
         name = CASES.get(idx, ("", None))[0]
@@ -389,6 +421,8 @@ class InjectingMock(MockBackend):
         if name == "role_word_inside_compound":
             word = _roles(prompt)[0][0]
             return text + f" Henvendelser rettes til {word}kontoret.", True
+        if name.startswith("role_word_inflected"):
+            return self._inflect_roles(name, text, prompt), True
         if name == "role_word_unplanned_person_labelled":
             return text + " Saken ble drøftet med fysioterapeuten Kari Hansen i går kveld.", True
         if name == "role_word_unplanned_person_generic":
@@ -673,6 +707,30 @@ def _check(state: gen.DocState) -> Tuple[bool, str]:
                 else "embedded_in_word")
         return (failure == "G14_roles" and want in hits and accepted and state.attempt >= 2
                 and any(pv.anchor for pv in state.record.planned)), f"G14={hits} attempt={state.attempt}"
+    if name == "role_word_inflected_relabelled":
+        # The injection inflects the first planted role word only; the accepted result carries the
+        # relabelled copy of the record and the original plan keeps the planted word.
+        roles = [pv for pv in state.record.planned if pv.anchor]
+        carried = [pv for pv in result["record"].planned if pv.anchor]
+        planted, surface = roles[0].value, carried[0].value
+        employment = result.get("output", {}).get("EMPLOYMENT", [])
+        return (accepted and failure is None and state.attempt == 1
+                and surface in (planted + "n", planted + "en") and surface in employment
+                and planted not in employment
+                and all(a.value == b.value for a, b in zip(roles[1:], carried[1:]))), \
+            f"planted={planted!r} surface={surface!r} EMPLOYMENT={employment} attempt={state.attempt}"
+    if name.startswith("role_word_inflected"):
+        hits = [(h["kind"], h["reason"]) for e in state.gate_log if e["stage"] == "G14_roles" for h in e["detail"]]
+        planted = [pv.value for pv in state.record.planned if pv.anchor]
+        employment = result.get("output", {}).get("EMPLOYMENT", [])
+        # The retry or repair is a clean mock text with the bare word, so whatever role word the final
+        # record plants is labelled as planted: the inflected first attempt was refused, not relabelled.
+        right_gate = (("generic_role_word", "embedded_in_word") in hits if name == "role_word_inflected_mixed"
+                      else failure == "G2_verbatim")
+        return (failure == expected and right_gate and accepted
+                and all(any(v in employment for v in gates.role_variants(w)) for w in planted)
+                and not any(w + sf in employment for w in planted for sf in ("n", "en"))), \
+            f"first_fail={failure} G14={hits} attempt={state.attempt} EMPLOYMENT={employment}"
     if name == "role_word_unplanned_person_labelled":
         labelled = [(l["type"], l["text"], l["pattern"]) for l in result.get("g7_labelled", [])]
         output = result.get("output", {})
@@ -2596,6 +2654,12 @@ def role_word_checks(taxonomy_index, clause_bank: dict, partition: dict) -> bool
     ]
     good_hits = [(t, gates.role_word_violations(t, r)) for t, r in good]
     bad_hits = [(t, [v["reason"] for v in gates.role_word_violations(t, r)], want) for t, r, want in bad]
+    sig_roles = [{"word": "fastlege", "name": "Kari Hansen", "definite": False}]
+    report("signature_line_counts_as_beside_the_name",
+           not gates.role_word_violations("Med hilsen\nKari Hansen\nfastlege", sig_roles)
+           and bool(gates.role_word_violations("Kari Hansen\n\nfastlege", sig_roles))
+           and bool(gates.role_word_violations("Kari Hansen\nAvdeling X\nfastlege", sig_roles)),
+           "one line break between name and title passes; a blank line or another line between fails")
     report("gate_passes_role_words_beside_the_name", all(not h for _t, h in good_hits),
            f"cases={len(good)} violations={[t for t, h in good_hits if h]}")
     report("gate_rejects_generic_and_embedded_use", all(want in got for _t, got, want in bad_hits),
@@ -2607,6 +2671,80 @@ def role_word_checks(taxonomy_index, clause_bank: dict, partition: dict) -> bool
     present = (gates.role_present("lege", "Legen Oda") is False and gates.role_present("lege", "Lege Oda Rørvik")
                and gates.role_present("lege", "overlege Oda") is False and gates.role_present("lege", "lege Oda"))
     report("role_present_is_whole_word_either_case", bool(present), "lege/Lege/overlege/legen")
+
+    # -- inflected role words: relabelled to the written surface only when that over-labels nothing --
+    fastlege = [{"word": "fastlege", "name": "Kari Hansen", "definite": False}]
+    advokat = [{"word": "advokat", "name": "Per Berg", "definite": False}]
+    relabel_cases = [
+        # (text, roles, expected {planted: surface})
+        ("Hun ble fulgt opp av fastlegen Kari Hansen.", fastlege, {"fastlege": "fastlegen"}),
+        ("Fastlegen Kari Hansen sendte henvisningen. Kari Hansen, fastlegen, ringte også.", fastlege,
+         {"fastlege": "fastlegen"}),
+        ("Fastlegen, Kari Hansen, har vurdert saken.", fastlege, {"fastlege": "fastlegen"}),
+        ("Advokatene Per Berg og Ola Nordmann møtte.", advokat, {"advokat": "advokatene"}),
+        ("Advokaten Per Bergs brev kom i går.", advokat, {"advokat": "advokaten"}),
+        # mixed: a bare use next to the inflected one, two different suffixes, a use away from the name
+        ("Fastlege Kari Hansen skrev. Fastlegen Kari Hansen ringte.", fastlege, {}),
+        ("Advokaten Per Berg og advokatene Per Berg møtte.", advokat, {}),
+        ("Fastlegen Kari Hansen skrev. Fastlegen mente senere at det var ugrunnet.", fastlege, {}),
+        # compounds are not inflections
+        ("Fastlegen Kari Hansen skrev til fastlegekontoret.", fastlege, {}),
+        ("Advokatfirma Per Berg tok saken.", advokat, {}),
+        ("Advokaten Per Berg leverte en advokatattest.", advokat, {}),
+        # anaphoric: no name beside the word (B12)
+        ("Fastlegen mente at det var ugrunnet.", fastlege, {}),
+        ("Hun møtte Kari Hansen. Senere sa fastlegen at det var ugrunnet.", fastlege, {}),
+    ]
+    got_relabel = [gates.relabel_inflected_roles(t, r) for t, r, _w in relabel_cases]
+    report("inflected_beside_name_is_relabelled", all(g == w for g, (_t, _r, w) in zip(got_relabel, relabel_cases)),
+           f"cases={len(relabel_cases)} wrong={[(t, g) for g, (t, _r, w) in zip(got_relabel, relabel_cases) if g != w]}")
+    # After relabelling, the unchanged G14 check accepts exactly what the rule accepted.
+    after = []
+    for text, roles, _w in relabel_cases:
+        sur = gates.relabel_inflected_roles(text, roles)
+        after.append(not gates.role_word_violations(text, [{**r, "word": sur.get(r["word"], r["word"])} for r in roles]))
+    report("relabelled_text_passes_g14_and_the_rest_still_fails",
+           after == [bool(w) for _t, _r, w in relabel_cases], f"passes={after}")
+    surface_in_text = all(w[k].lower() in t.lower() for t, _r, w in relabel_cases for k in w)
+    spec_roles, surfaces = gen._relabelled_roles(fastlege, "Fastlegen Kari Hansen ringte.")
+    report("relabelled_roles_helper_rewrites_the_spec_word",
+           surface_in_text and spec_roles[0]["word"] == "fastlegen" and surfaces == {"fastlege": "fastlegen"},
+           f"spec={spec_roles} surfaces={surfaces}")
+
+    # -- the sparse-profile prompt rule: no personal data except the listed values -------------------
+    sparse_rule = gen._SPARSE_NO_INVENTED_DATA_RULE
+    kinds_named = all(k in sparse_rule for k in (
+        "personnavn", "fødselsnumre", "telefonnumre", "e-postadresser", "adresser", "postnumre", "saksnumre",
+        "registreringsnumre", "kontonumre", "datoer", "skjemaoverskrift"))
+    sparse_prompts = {}
+    for profile, genre, band in (("minimal", "gp_referral", (400, 800)), ("light", "nav_decision", (800, 1600)),
+                                 ("typical", "gp_referral", (1600, 2800)), ("dense", "gp_referral", (2800, 4000))):
+        bank_ = dataset_mod.select_clause_bank(clause_bank, partition, "train")
+        negatives_ = bank_.pop("negatives")
+        bank_.pop("negatives", None)
+        plan_ = _plan_for(3, genre, profile, "nb", band, type_target=2 if profile == "minimal" else 8)
+        data.use_pools(dataset_mod.select_pools(partition, "train"))
+        try:
+            rec_ = gen.sample_record(random.Random(9), 8100, plan_, "seeded", taxonomy_index, bank_, public_figures,
+                                     negative_bank=negatives_, dataset="train")
+        finally:
+            data.use_pools(data.full_pools())
+        sparse_prompts[profile] = (rec_.profile, model_visible(gen.build_prompt(rec_)))
+    free_plan = gen.DocPlan(idx=4, genre="admin_circular", variant="prose_letter", form="nb", length_band=(800, 1600),
+                            forced_types=[], profile="pii_free", type_target=0, art9_cap=1, pii_free=True)
+    free_rec = gen.sample_record(random.Random(9), 8101, free_plan, "seeded", taxonomy_index,
+                                 dataset_mod.select_clause_bank(clause_bank, partition, "train"), public_figures)
+    free_prompt = model_visible(gen.build_prompt(free_rec))
+    report("minimal_and_light_prompts_carry_the_no_invented_data_rule",
+           kinds_named and all(sparse_rule in sparse_prompts[p][1] for p in ("minimal", "light"))
+           and all(sparse_prompts[p][0] == p for p in sparse_prompts),
+           f"kinds_named={kinds_named} minimal={sparse_rule in sparse_prompts['minimal'][1]} "
+           f"light={sparse_rule in sparse_prompts['light'][1]}")
+    report("typical_dense_and_pii_free_prompts_do_not",
+           not any(sparse_rule in sparse_prompts[p][1] for p in ("typical", "dense")) and sparse_rule not in free_prompt
+           and "Ikke skriv personnavn, initialer" in free_prompt,
+           f"typical={sparse_rule in sparse_prompts['typical'][1]} dense={sparse_rule in sparse_prompts['dense'][1]} "
+           f"pii_free={sparse_rule in free_prompt}")
 
     # -- the unplanned role words (G7) -----------------------------------------------------------
     lex = genres_mod.professional_lexicon()

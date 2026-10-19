@@ -2207,6 +2207,25 @@ _NO_META_RULE = (
     "personar enn dei nemnde» eller «det er ikkje opplyst om andre» på nynorsk.")
 
 
+# With one or two planned values the model has little to write about and fills the gap with a form:
+# a header of Fødselsnummer, Adresse and Saksnummer lines whose values it invents, and G7 and G14
+# reject every one of them (the full_bench run discarded 9 of 10 minimal and 15 of 43 light documents,
+# nearly all for an invented fødselsnummer, postal code, plate or case number or a [Dato]
+# placeholder). The PII-free prompt avoids this by forbidding each identifier kind by name; this is
+# the same rule for the profiles that carry a few listed values, with the listed values as the
+# only exception.
+_SPARSE_PROFILES = ("minimal", "light")
+_SPARSE_NO_INVENTED_DATA_RULE = (
+    "Dokumentet skal ikke inneholde noen personopplysning av noe slag utover verdiene og opplysningene "
+    "som er listet opp ovenfor. Ikke skriv personnavn, initialer, fødselsnumre, telefonnumre, "
+    "e-postadresser, nettadresser, adresser, postnumre, saksnumre, registreringsnumre (bilskilt), "
+    "organisasjonsnumre, kontonumre, datoer eller aldersangivelser som ikke står i listen, og ikke "
+    "finn på dem for å fylle ut teksten. Ingen skjemaoverskrift eller feltlinje («Fødselsnummer:», "
+    "«Adresse:», «Saksnummer:», «Dato:») for verdier som ikke er listet opp; en identifikasjonsblokk har "
+    "bare linjer for verdier fra listen, og er det ingen slike, åpner dokumentet uten blokk. Er "
+    "en opplysning ikke oppgitt, utelater du den helt i stedet for å gjette eller sette inn en plassholder.")
+
+
 def _prompt_rules(record: Record, planned_types: Set[str], marked: bool, *,
                   first_part: bool = True, section: bool = False,
                   items: Optional[Sequence[PlannedValue]] = None, negatives: bool = False) -> List[str]:
@@ -2305,6 +2324,8 @@ def _prompt_rules(record: Record, planned_types: Set[str], marked: bool, *,
         "ikke finnes i et register, at den er uklar eller ubekreftet, eller at ingen slike forhold "
         "foreligger. Hver opplysning er sann og står som et nøytralt faktum.",
     ]
+    if record.profile in _SPARSE_PROFILES:
+        rules.append(_SPARSE_NO_INVENTED_DATA_RULE)
     if negatives:
         rules.append(_NEGATIVE_PLACEMENT_RULE)
     if record.planted_negatives:
@@ -3018,6 +3039,39 @@ def _role_specs(record: Record) -> List[dict]:
             for pv in record.planned if pv.anchor]
 
 
+def _relabelled_roles(specs: Sequence[dict], text: str) -> Tuple[List[dict], Dict[str, str]]:
+    """Rewrite planted role words to the inflected surface the model wrote, where that is safe.
+
+    The model often writes "fastlegen Kari Hansen" for the planted "fastlege". When every
+    occurrence of the planted string is that one inflected form and stands beside the person's
+    name (`gates.relabel_inflected_roles`), the planted EMPLOYMENT value becomes the written
+    surface, the way a seeded clause is extended to what the model wrote; otherwise the specs are
+    returned unchanged and G2/G14 judge the text as before.
+
+    Args:
+        specs: `_role_specs` of the record.
+        text: The document or section.
+
+    Returns:
+        `(specs with the relabelled words, {planted word: surface})`.
+    """
+    surfaces = gates.relabel_inflected_roles(text, specs)
+    return [{**spec, "word": surfaces.get(spec["word"], spec["word"])} for spec in specs], surfaces
+
+
+def _record_with_roles(record: "Record", surfaces: Dict[str, str]) -> "Record":
+    """A copy of the record whose planted role words are the relabelled surfaces (the original is untouched).
+
+    The original stays as planned because a later attempt may write the bare word, and the
+    repair prompt must still ask for what was planned.
+    """
+    if not surfaces:
+        return record
+    planned = [dataclasses.replace(pv, value=surfaces[pv.value]) if pv.anchor and pv.value in surfaces else pv
+               for pv in record.planned]
+    return dataclasses.replace(record, planned=planned)
+
+
 def _verbatim_with_roles(planned_values: Sequence[str], role_values: Sequence[str],
                          negative_texts: Sequence[str], text: str) -> Tuple[bool, List[str]]:
     """G2 over the literals, the negatives and the role words.
@@ -3110,6 +3164,15 @@ def evaluate_candidate(
     if no_subject and literal_values:
         return fail("plan_inconsistent", "a PII-free record must plan no values")
     negative_texts = _realise_negatives(record.planted_negatives, clean_text)
+    # A role word written only in one inflected form, always beside its person's name, is relabelled
+    # to that form before G2 and G14 look at it (see `_relabelled_roles`); from here `record` is the
+    # relabelled copy, so the labels, the G7 role sweep and the accepted result all use the surface.
+    _specs, role_surfaces = _relabelled_roles(_role_specs(record), clean_text)
+    record = _record_with_roles(record, role_surfaces)
+    literal_values = [
+        pv.value for pv in record.planned
+        if pv.value is not None and (pv.value_kind == "value" or pv.strategy == "seeded")
+    ]
     role_values = [pv.value for pv in record.planned if pv.anchor]
     g2_ok, g2_missing = _verbatim_with_roles(literal_values, role_values, negative_texts, clean_text)
     missing_marks = [pv.type for pv in record.planned if pv.strategy == "marked" and pv.type not in marked_spans]
@@ -3389,6 +3452,20 @@ def evaluate_section(
     literals = [pv.value for pv in planned
                 if pv.value is not None and (pv.value_kind == "value" or pv.strategy == "seeded")]
     negative_texts = _realise_negatives(negatives, clean)
+    # Same relabelling as the joined document: a role word written in one inflected form beside its
+    # person's name passes this section as that form. The joined text decides whether the whole
+    # document is consistent (a bare use in another section makes it mixed there).
+    _specs, role_surfaces = _relabelled_roles(_role_specs(record), clean)
+    # A word an earlier, accepted section already wrote bare is a mixed use the moment this section
+    # writes it inflected, so it is refused now rather than at the join. Otherwise the joined text
+    # decides whether the sections agree on one surface.
+    earlier = "\n\n".join(sec.text for sec in plan.sections[:k])
+    role_surfaces = {w: sf for w, sf in role_surfaces.items() if not gates.role_present(w, earlier)}
+    role_specs = [{**spec, "word": role_surfaces.get(spec["word"], spec["word"])} for spec in _role_specs(record)]
+    planned = [dataclasses.replace(pv, value=role_surfaces[pv.value])
+               if pv.anchor and pv.value in role_surfaces else pv for pv in planned]
+    literals = [pv.value for pv in planned
+                if pv.value is not None and (pv.value_kind == "value" or pv.strategy == "seeded")]
     g2_ok, g2_missing = _verbatim_with_roles(
         literals, [pv.value for pv in planned if pv.anchor], negative_texts, clean)
     missing_marks = [pv.type for pv in planned if pv.strategy == "marked" and pv.type not in marked_spans]
@@ -3416,10 +3493,9 @@ def evaluate_section(
     everything = _document_literals(record)
     # Every planted role word of the document is checked in every section: a section that uses
     # another section's word for someone else is as wrong as one that misuses its own.
-    earlier = "\n\n".join(sec.text for sec in plan.sections[:k])
     roles_ok, role_hits = gates.gate_identifier_roles(
         clean, [(pv.type, pv.value) for pv in planned if pv.value_kind == "value"], everything,
-        owners=_ownership_context(record), role_words=_role_specs(record), earlier=earlier)
+        owners=_ownership_context(record), role_words=role_specs, earlier=earlier)
     if not roles_ok:
         return fail("G14_roles", role_hits)
     covered = everything + [sub for neg in record.planted_negatives for sub in neg.also_labelled.values()]

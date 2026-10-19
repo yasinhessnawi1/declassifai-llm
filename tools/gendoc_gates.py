@@ -1454,7 +1454,71 @@ def _adjacent(text: str, start: int, end: int, mentions: Sequence[Tuple[int, int
         if (not any(c in between for c in _SENTENCE_BREAK_CHARS)
                 and len(re.findall(r"\w+", between)) <= ROLE_ADJACENT_TOKENS):
             return True
+        # A signature block ("Kari Hansen\nfastlege") puts the title on the line next to the name;
+        # B12's "attached to a named person" holds, and these were 40% of the role-word rejections
+        # in the full benchmark run. Only a single line break with nothing else between counts.
+        if between.count("\n") == 1 and not between.strip(" \t\n,"):
+            return True
     return False
+
+
+# The closed set of inflection suffixes a planted role word may take and still be that word relabelled
+# to the surface the model wrote: definite singular (-en, -n after a vowel, -a, -et) and plural
+# (-er, -ene, -ane). A compound ("advokatfirma", "legekontor", "veterinærattest") has a different
+# tail and is not in it, so it stays an embedded occurrence and the document is rejected.
+ROLE_INFLECTION_SUFFIXES = ("n", "en", "a", "et", "er", "ene", "ane")
+
+
+def _inflection_suffix(tail: str) -> Optional[str]:
+    """The inflection suffix a tail consists of, with an optional genitive -s, or None.
+
+    `tail` is the run of letters after the role word. "en" and "ens" are the suffix "en"; "s" alone
+    is the bare word's genitive (not an inflection) and "middel" is a compound.
+    """
+    for suffix in sorted(ROLE_INFLECTION_SUFFIXES, key=len, reverse=True):
+        if tail in (suffix, suffix + "s"):
+            return suffix
+    return None
+
+
+def relabel_inflected_roles(text: str, roles: Sequence[dict]) -> Dict[str, str]:
+    """Find planted role words the model wrote only in one inflected form, always beside the name.
+
+    The prompt asks for the role word exactly as planted, and the model often writes the definite or
+    plural form instead ("fastlegen Kari Hansen" for the planted "fastlege"). Labels are exact
+    strings, so the planted string is then absent or embedded in a longer word and the document
+    is rejected, although what the model wrote is a correct role word. The planted value may be
+    rewritten to the surface form actually written when that cannot over-label:
+
+    * every occurrence of the planted string in the document is that word plus one and the same
+      suffix of `ROLE_INFLECTION_SUFFIXES` (a capital first letter is the same surface);
+    * every such occurrence stands beside the person's name (`_adjacent`), so B12 holds. An anaphoric
+      "fastlegen mente" without the name, a bare occurrence next to the inflected one, a second
+      suffix and a compound all leave the word out of the result, and today's rejection stands.
+
+    Args:
+        text: The document.
+        roles: The planted role words as `{"word", "name", ...}` dicts. A name given only in an
+            earlier section does not make an occurrence the person's role, as in G14.
+
+    Returns:
+        `{planted word: surface}` for each role word that qualifies. The surface keeps the planted
+        word's own first letter, so `role_variants` yields the capitalised form too.
+    """
+    result: Dict[str, str] = {}
+    for role in roles:
+        word, name = role["word"], role["name"]
+        occs = _role_occurrences(text, word)
+        if not occs or any(o["embedded_before"] for o in occs):
+            continue
+        suffixes = {_inflection_suffix(o["tail"]) for o in occs}
+        if None in suffixes or len(suffixes) != 1:
+            continue
+        suffix = suffixes.pop()
+        mentions = _mention_spans(text, _name_refs(name))
+        if all(_adjacent(text, o["start"], o["end"] + len(suffix), mentions) for o in occs):
+            result[word] = word + suffix
+    return result
 
 
 def role_word_violations(text: str, roles: Sequence[dict], earlier: str = "") -> List[dict]:
