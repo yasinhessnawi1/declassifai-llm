@@ -97,3 +97,10 @@ tier C (clauses), where span boundaries are long and judgement-heavy.
   ~0.92 on gold2 (rare identifier types the D1 training data barely has); tier C ~0.55 exact on both.
   E0 (9B) needs a GPU re-score on both sets.
 
+- 2026-10-25 — D2 relabelling complete: all 27,737 non-held-out corpus docs → `data/corpus_v2_teacher/labels_all.jsonl`
+  (this box 6,944 + second V100 7,936 + Kaggle 2×T4 runs 1-5 12,857). Kaggle: 16-20 s/doc per T4 at batch 8
+  with flash-linear-attention (29.8 s/doc without), no OOM skips. 205 docs labelled early but later drawn
+  into gold2/slice2 are excluded. 1,360 docs were labelled twice (runs 1 and 2); 61 differ (batch-size
+  fp16 nondeterminism), the first label is kept. 32 docs have no spans. Full-corpus QA vs a length-matched
+  slice: every type with ≥0.1 spans/doc is within 0.86-1.04x except ECONOMIC_STATUS (0.72x); CRIMINAL's
+  earlier 0.70x was a template artefact (1.01x overall). Rare types (<0.02/doc) are under-predicted.
