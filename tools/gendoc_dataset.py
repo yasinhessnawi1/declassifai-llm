@@ -1,7 +1,6 @@
 """Two datasets that never mix: the held-out benchmark and the training set.
 
-`docs/PROJECT_SPEC_V2.md` Section 4 asks for a benchmark that is held out,
-published and hard, and a training set that is large and allowed to be easier.
+The benchmark is held out, published and hard, and the training set is large and allowed to be easier.
 Those are only two different things if no string a model is scored on was ever
 generated into its training data. A shared clause text is the obvious leak: the
 benchmark's "lider av type 2 diabetes" would be a sentence the detector has
@@ -112,7 +111,7 @@ NEGATIVE_BATCH_SALT = "gendoc-negatives-batch-v1"
 CLAUSE_BATCH_BENCHMARK_RATIO = 0.25
 CLAUSE_BATCH_SALT = "gendoc-clauses-batch-v1"
 
-# The two near-misses `PROJECT_SPEC_V2.md` found in the gold set (every apparent
+# The two near-misses found in the gold set (every apparent
 # trade-union hit was a case number containing "LO") and `ANNOTATION_SPEC.md` B7
 # (a refusal to disclose). They are the benchmark's canonical hard negatives, so
 # they are pinned to it rather than left to the hash.

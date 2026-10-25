@@ -25,7 +25,7 @@ TAXONOMY_PATH = os.path.join(_ROOT, _mig.TAXONOMY)
 LEGACY_TYPES: Set[str] = set(_mig.RENAME) | set(_mig.SPLIT)
 
 # The v2 types the corpus can be trusted for. These are the v2 images of the seven
-# legacy types that score >=0.91 relaxed F1 against the gold set (docs/DATA_QUALITY.md).
+# legacy types that score >=0.91 relaxed F1 against the gold set.
 # DATE_TIME splits into DATE_TIME and DATE_OF_BIRTH; both inherit its reliability.
 # AGE is left out: the corpus almost never tagged a bare age, so an absent AGE span
 # in a corpus document means "not annotated", not "no age".

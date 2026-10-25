@@ -13,8 +13,8 @@ applied to which value; nothing is silently wrong.
 All randomness goes through a caller-supplied `random.Random`, so a run seeded
 with `--seed N` is fully reproducible end to end.
 
-Checksum policy, recorded per identifier because `docs/SYNTHETIC_DATA_SPEC.md`
-Section 5 asks for one policy stated rather than a mixture left implicit:
+Checksum policy, recorded per identifier because one policy must be
+stated rather than a mixture left implicit:
 
 * Real checksum, generated valid and validated in G4: `fødselsnummer` and
   `D-nummer` (two mod-11 digits), `organisasjonsnummer` (mod-11),

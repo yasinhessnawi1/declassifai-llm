@@ -12,8 +12,8 @@ lists are small enough to vendor.
 This module also owns loading the three contract files that parallel workstreams
 are producing (`data/synthetic/taxonomy.json`, `types_config.yaml`,
 `clause_bank.json`). Those files may not exist yet, so every loader falls back to
-a built-in default that matches the contract shape described in
-`docs/PROJECT_SPEC_V2.md` Section 2 (the 59-type, three-tier taxonomy). The
+a built-in default that matches the contract shape of
+the 59-type, three-tier taxonomy (mechanical, contextual, judgement). The
 fallback is not a toy: it is the full 59-type table transcribed from the spec, so
 the generator is usable end-to-end before the real files land, and swaps over
 silently once they do.
@@ -262,9 +262,9 @@ AGENCY_NAMES: List[str] = [
 ]
 
 # ---------------------------------------------------------------------------
-# The 59-type taxonomy fallback (PROJECT_SPEC_V2.md Section 2), used whenever
+# The 59-type taxonomy fallback, used whenever
 # data/synthetic/taxonomy.json has not been produced yet. Kept in sync with
-# the spec table by construction: tier, GDPR flag, legacy 16-type mapping and
+# the taxonomy definition by construction: tier, GDPR flag, legacy 16-type mapping and
 # whether the type's value is a discrete "value" or a narrative "clause".
 # ---------------------------------------------------------------------------
 
@@ -319,7 +319,7 @@ _LEGACY_MAP = {
 
 
 def _default_taxonomy() -> dict:
-    """Build the embedded 59-type taxonomy matching PROJECT_SPEC_V2.md Section 2."""
+    """Build the embedded 59-type, three-tier taxonomy."""
     types = []
     for name in _TIER_A:
         types.append({

@@ -1,13 +1,13 @@
-"""Automated crude scoring of screening outputs (docs/MODEL_SELECTION.md measurements).
+"""Automated crude scoring of screening outputs (the model-selection measurements).
 
-For every raw/<slug>/<prompt_id>.txt this computes, per docs/SYNTHETIC_DATA_SPEC.md SS3
-and the task's screening protocol:
+For every raw/<slug>/<prompt_id>.txt this computes, per the task's
+screening protocol:
   (a) verbatim-inclusion rate of planned values/clauses (exact substring check)
   (b) marker-discipline rate for the marked-generation prompts
   (c) crude English-leakage / placeholder / instruction-echo flags
 
 This is a screen, not a verdict: read the flagged files before concluding anything
-(SYNTHETIC_DATA_SPEC.md SS8's "a keyword count is not evidence" rule applies here too).
+(a keyword count is not evidence about spans, and that applies here too).
 
 Usage:
     myenv/bin/python score_outputs.py [--slug SLUG ...]   # default: all slugs under raw/

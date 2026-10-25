@@ -1,7 +1,6 @@
 """Generate synthetic Norwegian PII documents with labels correct by construction.
 
-The core idea, from `docs/SYNTHETIC_DATA_SPEC.md` Section 6 and
-`docs/PROJECT_SPEC_V2.md` Section 3: sample a typed record first (people,
+The core idea: sample a typed record first (people,
 identifiers, clauses), ask a language model to *realise* that record as a
 document in a given genre, then locate every planted value in the output by
 exact substring search. The label is never guessed -- it is either found
@@ -87,7 +86,7 @@ Norwegian document would carry it, and never more of them into one document than
 its profile can absorb. The target is all 57 taxonomy types.
 
 **Two datasets, never mixed.** `--dataset train` is the large, easier set;
-`--dataset benchmark` is the held-out one (`docs/PROJECT_SPEC_V2.md` Section 4).
+`--dataset benchmark` is the held-out one (never trained on, kept apart from the training set).
 Each draws only from its own share of the clause bank and of the name, street and
 employer pools, fixed in `data/synthetic/benchmark_partition.json`
 (`tools/gendoc_dataset.py`), so no string a benchmark scores on was generated into
@@ -3271,7 +3270,7 @@ def evaluate_candidate(
             return fail("G7_unplanned_pii", rejecting)
 
     # Unplanned full names, honorific+surname forms and dates are labelled
-    # rather than regenerated (PROJECT_SPEC_V2.md Section 3.1). A name the
+    # rather than regenerated (safe because their span boundaries are unambiguous). A name the
     # model invented still has to clear the public-figure check.
     dob_forms = _date_of_birth_forms(record.person) if record.person else set()
     labelled = []
@@ -4058,8 +4057,8 @@ def measure_g7_false_positive_rate(paths: List[str], place_names: Set[str], agen
     }
 
 
-# Share of documents planned in Nynorsk. `docs/SYNTHETIC_DATA_SPEC.md` Section 4
-# asks for a deliberate mix and the project's target is 35% accepted. Pilot v2
+# Share of documents planned in Nynorsk. The plan calls
+# for a deliberate mix and the project's target is 35% accepted. Pilot v2
 # planned 35% and accepted 26%, because a Nynorsk document fails the verbatim
 # gate more often -- the model drifts into Bokmål inflections around a seeded
 # Bokmål-free clause. A document's form is fixed by the plan and every retry

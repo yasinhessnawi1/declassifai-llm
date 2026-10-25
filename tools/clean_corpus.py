@@ -28,7 +28,8 @@ dropped and counted.
 
 What this script does **not** do is fix the labels. Against the gold set the corpus scores
 0.966 relaxed F1 on seven types and 0.26-0.55 on five others, and no deterministic pass
-can close that gap -- see `docs/DATA_QUALITY.md`. `--reliable-only` emits just the v2
+can close that gap, because the corpus labels are inconsistent
+(99.7% of duplicated documents carry contradictory labels). `--reliable-only` emits just the v2
 images of the seven types worth keeping (`v2_schema.CORPUS_TRUSTED`), for a training set
 whose remaining types come from re-annotation.
 

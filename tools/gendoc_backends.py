@@ -1,8 +1,8 @@
 """Pluggable generation backends: a deterministic mock and a transformers-based one.
 
 The model to use for real generation has not been chosen yet (that is a
-separate, parallel workstream -- see `docs/MODEL_SELECTION.md`, not yet
-written). This module defines the backend contract both a screening result and
+separate, parallel workstream; its screening code is in
+`data/synthetic/screening/`). This module defines the backend contract both a screening result and
 this generator's own tests can rely on, and implements it twice:
 
 * `MockBackend` -- a deterministic template filler with no ML dependency at
@@ -17,7 +17,7 @@ this generator's own tests can rely on, and implements it twice:
   explain-away after the clause itself) is a contradiction finding. It is a stand-in
   that exercises the plumbing, not a measurement of what the model will find.
 * `HFBackend` -- the real backend, used for every pilot and smoke run with the
-  model `docs/MODEL_SELECTION.md` settles on (`Qwen/Qwen3.5-9B`): fp16, sdpa
+  model that screening settled on (`Qwen/Qwen3.5-9B`): fp16, sdpa
   attention, chat template, batched generation, and a hook to disable
   Qwen3-style "thinking" via `enable_thinking=False`, probed once at
   construction rather than assumed. `temperature=0` switches it to greedy
@@ -632,8 +632,7 @@ class HFBackend(GenerationBackend):
     """Batched transformers backend for the chosen instruct model.
 
     Loads in fp16 with `attn_implementation="sdpa"` (this machine's Volta GPU
-    has no FlashAttention-2 support, per `docs/SYNTHETIC_DATA_SPEC.md` Section
-    2), applies the model's chat template, and, when the template accepts it,
+    has no FlashAttention-2 support), applies the model's chat template, and, when the template accepts it,
     passes `enable_thinking=False` to suppress Qwen3-style reasoning traces in
     the output -- probed once at construction time rather than assumed, since
     not every chat template takes that argument.

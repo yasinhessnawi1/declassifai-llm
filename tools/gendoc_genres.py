@@ -1,6 +1,6 @@
 """The genre catalogue, the density profiles, and which types each genre may host.
 
-`docs/SYNTHETIC_DATA_SPEC.md` Section 4 asks for genre diversity, not just
+The generator needs genre diversity, not just
 lexical diversity -- the existing 32k-document corpus fails because it is
 really two templates with varied wording. This module encodes, per genre, which
 types are plausible so the record sampler can pick a realistic mix (a dismissal
@@ -64,8 +64,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 VARIANTS = ["field_header", "prose_letter", "numbered_findings", "table_summary", "minutes"]
 
-# Density profiles. Each draws its own length band: `docs/SYNTHETIC_DATA_SPEC.md`
-# Section 4 asks for ~400 to ~4,000 characters and the case-file profile extends
+# Density profiles. Each draws its own length band: documents
+# should run ~400 to ~4,000 characters and the case-file profile extends
 # that to 7,000, which is where a real multi-party case file sits. `types` is the planned distinct-type target, `bands` the
 # length bands the profile draws from, `cast` the number of people beyond the
 # data subject and the document's author, and `art9` the Article 9 cap policy
@@ -143,7 +143,7 @@ def art9_cap(rng: random.Random, profile: str) -> int:
     return 3 if roll < 0.35 else (2 if roll < 0.75 else 1)
 
 
-# Weighted age bands per profile name. `docs/PROJECT_SPEC_V2.md` asks for
+# Weighted age bands per profile name. Choices here follow
 # measurements rather than impressions; pilot v2's accepted subjects clustered
 # at 70-85 because ages were drawn uniformly from (18, 85), which is not what
 # any of these document types sees. Working age dominates everywhere except the
@@ -1281,7 +1281,7 @@ ETHNICITY_ALLOWED_GENRES = {
     "gp_referral", "psychologist_note", "hospital_discharge",
 }
 
-# Types `docs/SYNTHETIC_DATA_SPEC.md` Section 5 says must be forced in because
+# Types that must be forced in because
 # the existing corpus is sparse in them, plus the special categories the clause
 # bank covers thinly.
 RARE_TYPES = [

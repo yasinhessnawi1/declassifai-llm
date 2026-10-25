@@ -1,7 +1,6 @@
 """Validation gates for the synthetic document generator (G2-G7 of the spec).
 
-`docs/PROJECT_SPEC_V2.md` Section 3 and `docs/SYNTHETIC_DATA_SPEC.md` Section 7
-both insist the "labels correct by construction" guarantee is not enough on its
+The "labels correct by construction" guarantee is not enough on its
 own: it guarantees every emitted span is real, not that the set of spans is
 complete, diverse or safe. These gates check the things construction does not
 guarantee automatically:
@@ -34,12 +33,11 @@ plan) and G8 (sample dump) are orchestrated directly in
 `tools/generate_documents.py` since they operate over the whole batch rather
 than one document; they are documented here for completeness of the gate list.
 
-`docs/SYNTHETIC_DATA_SPEC.md` Section 7.6 says diversity should be checked by
-"skeleton-hashing the output the way tools/sample_gold.py does -- digits to #,
-capitalised tokens to N". `tools/sample_gold.py` does not actually do this: it
+Diversity should be checked by skeleton-hashing the output (digits to #,
+capitalised tokens to N), as `tools/sample_gold.py` is assumed to do. It does not: it
 hashes the raw document text with plain md5, with no normalisation. That
-normalising skeleton hash is implemented fresh here to match what the spec
-describes; see the final report for this discrepancy.
+normalising skeleton hash is implemented fresh here to match that
+description; see the final report for this discrepancy.
 """
 
 from __future__ import annotations
@@ -430,8 +428,8 @@ def gate_near_duplicate(
 # (a) never crosses a newline, (b) treats organisations as organisations, (c)
 # only calls something a name when it has name evidence -- a known given name,
 # an honorific, or a role title in front of a surname -- and (d) says what to do
-# with each hit. `docs/PROJECT_SPEC_V2.md` Section 3.1 allows an unplanned
-# value to be labelled instead of regenerated; that is safe exactly when the
+# with each hit. An unplanned
+# value may be labelled instead of regenerated; that is safe exactly when the
 # span boundary is unambiguous, which holds for a full name, an honorific plus
 # surname (B21 in docs/ANNOTATION_SPEC.md) and a date, and does not hold for a
 # role title plus bare surname or for an unplanned identifier, whose owner and

@@ -10,4 +10,5 @@ Sonnet subagents annotate corpus documents against `docs/ANNOTATION_SPEC.md`.
 - Docs are sampled with `tools/sample_gold.py --exclude <all existing sets>` and relabelled with fresh
   ids (G2A…, S2A…); the original corpus labels are stripped so annotators cannot see them.
 
-Results and calibration: `docs/EXPERIMENTS_V2.md` (2026-10-10 entry).
+Calibration: two blind annotators agree at strict 0.93-0.95 / relaxed 0.98 before adjudication, and a single agent
+re-annotating existing gold blind scores strict 0.795 / relaxed 0.922 against it (the strict gap is Tier C boundaries).

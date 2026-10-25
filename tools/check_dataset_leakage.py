@@ -1,7 +1,7 @@
 """Check that a benchmark file and a training file share nothing a model could memorise.
 
-`docs/PROJECT_SPEC_V2.md` Section 4 keeps the benchmark and the training set
-apart so that a benchmark score measures generalisation. The generator enforces
+The benchmark is held out and kept apart from the training set
+so that a benchmark score measures generalisation. The generator enforces
 that at the source -- `tools/gendoc_dataset.py` partitions the clause bank and
 the name pools -- and this script is the independent check on what actually came
 out, run over finished files rather than trusted from the sampler:

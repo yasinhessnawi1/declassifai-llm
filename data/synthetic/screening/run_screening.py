@@ -1,7 +1,7 @@
 """Run the model-selection screening prompts against one candidate model.
 
 Loads a single HF model in fp16 with attn_implementation="sdpa" (V100/sm70: no
-flash-attn, no usable bf16 tensor cores per docs/SYNTHETIC_DATA_SPEC.md SS2), runs
+flash-attn, no usable bf16 tensor cores, as measured on this machine), runs
 every prompt in prompts.py through the model's own chat template, and writes raw
 text + timing/VRAM metrics to data/synthetic/screening/raw/<slug>/ and
 data/synthetic/screening/logs/<slug>.json.

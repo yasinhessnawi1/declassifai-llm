@@ -13,8 +13,9 @@ Qwen2.5-3B-Instruct (base, frozen, 4-bit quantized = ~2.5 GB VRAM)
 ```
 
 **Training data:** 32,439 raw Norwegian documents labeled by Gemini. The Gemini labels
-are being replaced -- see `docs/DATA_QUALITY.md` for the audit and
-`docs/ANNOTATION_SPEC.md` for the 16-type schema that supersedes them.
+are being replaced: they are inconsistent (99.7% of duplicated documents carry
+contradictory labels), and the annotation spec in `docs/ANNOTATION_SPEC.md`, with
+its 59-type schema, is the fix.
 
 **Hardware:** RTX 2060 (6GB VRAM) with 4-bit quantization + gradient checkpointing.
 Peak VRAM during training: ~5.6 GB.

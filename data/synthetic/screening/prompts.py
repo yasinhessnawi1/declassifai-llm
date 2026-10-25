@@ -1,4 +1,4 @@
-"""Screening prompts for model-selection (docs/MODEL_SELECTION.md).
+"""Screening prompts for choosing the generation model.
 
 Each prompt gives the candidate LLM a structured, JSON-ish record of values that
 must appear VERBATIM in the generated Norwegian public-sector document, plus 2-4
@@ -7,7 +7,7 @@ either must also appear verbatim ("seeded clause" prompts) or must be wrapped in
 inline markers the model itself inserts ("marked generation" prompts, marked=True).
 
 `values`: dict of label -> exact string that must be found as a substring of the
-output (case-sensitive, per SYNTHETIC_DATA_SPEC.md's verbatim-inclusion gate).
+output (case-sensitive, as the verbatim-inclusion gate requires).
 `clauses`: list of judgement-clause strings. For non-marked prompts these are also
 checked as verbatim substrings. For marked prompts, the check instead looks for a
 marker pair of the form ⟦TYPE: ...⟦ around whatever clause the model wrote.
