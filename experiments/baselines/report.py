@@ -21,6 +21,7 @@ import mapping  # noqa: E402
 from common import load_gold, read_jsonl  # noqa: E402
 from score_predictions import score  # noqa: E402
 from to_scored import collapse_gold, collapse_preds  # noqa: E402
+import coverage  # noqa: E402
 
 THRESHOLDS = (0.8, 0.5, 0.4)
 OUT_OF_TAXONOMY = {"CONTEXT_SENSITIVE", "IDENTIFIABLE_IMAGE", "MISC", "EVENT", "PRODUCT", "CONTEXT_SENSITIVE_F", "IDENTIFIABLE_IMAGE_F", "MISC_F", "CONTEXT_SENSITIVE_S", "IDENTIFIABLE_IMAGE_S"}
@@ -76,7 +77,7 @@ def main(d):
                 if label.startswith("all") and comp == comp_r0:
                     continue
                 tag = " [in-sample upper bound]" if engine == "standard" else ""
-                P(f"### {engine.upper()}{tag} on {g} - {label} ({len(comp)} groups)")
+                P(f"### {engine.upper()}{tag} on {g} - {label} ({len(comp)} groups; {coverage.header(r0engine if comp == comp_r0 and r0engine != engine else engine, comp, g)})")
                 P()
                 P("| step | threshold | exact F1 | lenient F1 | tier A / B / C exact | exact P / R |")
                 P("|---|---|---|---|---|---|")
@@ -131,6 +132,20 @@ def main(d):
             secs = {n: sum(r['seconds'] for r in rows) / len(rows) for n, rows in (("R0", r0), ("R1", r1), ("V", v), ("B", b), ("H", h0))}
             P(f"Mean seconds per document ({g}, CPU, 6 threads): " + ", ".join(f"{k} {v_:.2f}" for k, v_ in secs.items()) + ". (V and B are the added step only.)")
             P()
+    P("### Coverage and whole-taxonomy recall (unsupported types counted as misses; exact / lenient recall over ALL gold spans; headline stays supported-only F1)")
+    P()
+    P("| engine, step | gold | scored on | supported-only exact recall | whole-taxonomy exact / lenient recall |")
+    P("|---|---|---|---|---|")
+    for engine, r0engine in (("fast", "spacy"), ("standard", "standard")):
+        for g in ("gold_v2", "gold2_v2"):
+            if not os.path.exists(os.path.join(d, f"{engine}_H0_{g}.jsonl")):
+                continue
+            for step, rows, eng_, thr in ((f"{r0engine} R0", read_jsonl(os.path.join(d, f"{engine}_R0_{g}.jsonl")), r0engine, None), (f"{engine} H @0.8", read_jsonl(os.path.join(d, f"{engine}_H0_{g}.jsonl")), engine, 0.8)):
+                comp = set(mapping.groups_for(eng_))
+                res, _ = run(rows, g, eng_, comp, thr)
+                we, wl = coverage.whole_recall(res, eng_, comp, g)
+                P(f"| {step}{' [in-sample upper bound]' if engine == 'standard' else ''} | {g} | {coverage.header(eng_, comp, g)} | {res['per_tier']['ALL']['exact'][1]:.3f} | {we:.3f} / {wl:.3f} |")
+    P()
     P("### Cross-check: any-type relaxed recall / precision, in-harness (H), by threshold (standard rows are in-sample upper bounds)")
     P()
     P("| engine | gold | 0.8 R / P | 0.5 R / P | 0.4 R / P | 0.0 R / P |")

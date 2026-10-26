@@ -64,7 +64,7 @@ def collapse_preds(rows, engine, comparable, threshold):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("native")
-    ap.add_argument("--engine", choices=["spacy", "fast", "standard", "advanced", "types"], required=True)
+    ap.add_argument("--engine", choices=["spacy", "fast", "standard", "advanced", "types", "plain"], required=True)
     ap.add_argument("--gold", choices=["gold_v2", "gold2_v2"], default="gold_v2")
     ap.add_argument("--out", required=True)
     ap.add_argument("--gold-out", required=True)

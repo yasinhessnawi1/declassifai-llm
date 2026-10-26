@@ -57,32 +57,24 @@ def run_spacy_raw(docs):
     return rows
 
 
-def _whitespace_chunks(text, limit=1000):
-    """The thinnest chunker: consecutive pieces of at most `limit` characters, cut at a space."""
-    out, start = [], 0
-    while start < len(text):
-        end = min(start + limit, len(text))
-        if end < len(text):
-            cut = text.rfind(" ", start + 1, end)
-            end = cut if cut > start else end
-        out.append((start, end))
-        start = end + 1 if end < len(text) and text[end] == " " else end
-    return out
+from run_baseline_chunks import whitespace_chunks as _whitespace_chunks  # noqa: E402
 
 
-def run_gliner_raw(docs):
+def run_gliner_raw(docs, model_id="yasin9999/gliner_finetuned_v1", labels="product"):
     from gliner import GLiNER
 
     from detection_service.configs.standard_config import STANDARD_AVAILABLE_ENTITIES
+    import mapping
 
-    model = GLiNER.from_pretrained("yasin9999/gliner_finetuned_v1")
+    model = GLiNER.from_pretrained(model_id)
     model.eval()
+    label_list = STANDARD_AVAILABLE_ENTITIES if labels == "product" else sorted({v for v in mapping.PLAIN.values()})
     rows = []
     for d in docs:
         t0 = time.perf_counter()
         ents = []
         for s, e in _whitespace_chunks(d["text_input"]):
-            for p in model.predict_entities(d["text_input"][s:e], STANDARD_AVAILABLE_ENTITIES, threshold=0.40):
+            for p in model.predict_entities(d["text_input"][s:e], label_list, threshold=0.40):
                 ents.append({"label": p["label"], "text": p["text"], "start": s + p["start"], "end": s + p["end"], "score": p["score"]})
         rows.append({"id": d["id"], "entities": ents, "seconds": time.perf_counter() - t0})
     return rows
@@ -193,13 +185,15 @@ def main():
     ap.add_argument("--mode", choices=["raw_model", "stages", "harness"], required=True)
     ap.add_argument("--gold", nargs="+", choices=["gold_v2", "gold2_v2"], default=["gold_v2"])
     ap.add_argument("--limit", type=int)
+    ap.add_argument("--gliner-id", default="yasin9999/gliner_finetuned_v1", help="raw_model on standard: which GLiNER checkpoint")
+    ap.add_argument("--labels", choices=["product", "plain"], default="product", help="raw_model on standard: label set")
     ap.add_argument("--threshold", type=float, default=0.0, help="harness only; 0 keeps every entity (filter later by score)")
     ap.add_argument("--out", required=True, help="path template with {gold} (and {stage} for --mode stages)")
     a = ap.parse_args()
     for g in a.gold:
         docs = load_gold(g, a.limit)
         if a.mode == "raw_model":
-            res = {None: run_spacy_raw(docs) if a.engine == "fast" else run_gliner_raw(docs)}
+            res = {None: run_spacy_raw(docs) if a.engine == "fast" else run_gliner_raw(docs, a.gliner_id, a.labels)}
         elif a.mode == "stages":
             res = run_stages(docs, a.engine)
         else:

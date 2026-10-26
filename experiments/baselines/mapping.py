@@ -110,8 +110,33 @@ SPLITS = {
 SPLIT_ENGINES = ("standard", "advanced")
 
 
+# Plain-English labels per group, for models that are not trained on the product's label names (GLiNER2.5, and the
+# untuned GLiNER when the product's labels confuse it). Engine "plain" = the STANDARD grouping with these labels.
+PLAIN = {
+    "NATIONAL_ID": "national identity number", "ORG_NUMBER": "organization number", "PHONE": "phone number",
+    "EMAIL": "email address", "BANK_ACCOUNT": "bank account number", "IBAN": "iban", "CREDIT_CARD": "credit card number",
+    "CRYPTO": "crypto wallet address", "LICENSE_PLATE": "vehicle license plate", "IP_ADDRESS": "ip address", "URL": "url",
+    "PASSPORT": "passport number", "DRIVER_LICENSE": "driver license number", "IDENTITY_CARD": "identity card number",
+    "TAX_ID": "tax identification number", "INSURANCE_NUMBER": "insurance number", "MILITARY_ID": "military id",
+    "VISA_NUMBER": "visa number", "STUDENT_ID": "student id number", "FAX_NUMBER": "fax number", "USERNAME": "username",
+    "SOCIAL_MEDIA": "social media handle", "PASSWORD": "password", "DEVICE_ID": "device id", "CASE_NUMBER": "case number",
+    "DATE_TIME": "date", "DATE_OF_BIRTH": "date of birth", "ADDRESS": "street address", "POSTAL_CODE": "postal code",
+    "PERSON": "person name", "ORGANIZATION": "organization", "LOCATION": "location", "AGE": "age",
+    "EMPLOYMENT": "job title or employer", "FAMILY_RELATION": "family relationship", "MARITAL_STATUS": "marital status",
+    "ETHNICITY": "ethnicity", "NATIONALITY": "nationality", "DISABILITY": "disability", "GENDER": "gender",
+    "ACADEMIC_RECORD": "education or degree", "ANIMAL_INFO": "animal", "HEALTH": "medical condition or diagnosis",
+    "MEDICATION": "medication", "CRIMINAL": "criminal offence or charge", "ECONOMIC_STATUS": "economic situation",
+    "FINANCIAL": "financial information", "POLITICAL": "political affiliation", "SEXUAL_ORIENTATION": "sexual orientation",
+    "RELIGIOUS_BELIEF": "religious belief", "TRADE_UNION": "trade union membership", "BIOMETRIC_DATA": "biometric data",
+    "GENETIC_DATA": "genetic data", "IMMIGRATION_STATUS": "immigration status", "BEHAVIORAL_PATTERN": "behavioral pattern",
+    "AGE_INFO": "age-related vulnerability",
+}
+
+
 def engine_groups(engine: str) -> Dict[str, dict]:
     """The groups used for one engine: {name: {"types": [...], "labels": [...]}}. engine "types" = the 59 types themselves."""
+    if engine == "plain":
+        return {n: {"types": g["types"], "labels": [PLAIN[n]] if n in PLAIN else []} for n, g in engine_groups("standard").items()}
     if engine == "types":
         names = [t for grp in GROUPS.values() for t in grp["types"]]
         return {t: {"types": [t], "labels": [t]} for t in names}
@@ -171,7 +196,7 @@ def check() -> None:
     extra = [t for t in t2g if t not in taxo]
     assert not missing, f"types in no group: {missing}"
     assert not extra, f"unknown types: {extra}"
-    for e in ("spacy", "fast", "standard", "advanced", "types"):
+    for e in ("spacy", "fast", "standard", "advanced", "types", "plain"):
         label_to_group(e)
         missing = [t for t in taxo if t not in type_to_group(e)]
         assert not missing, (e, missing)
