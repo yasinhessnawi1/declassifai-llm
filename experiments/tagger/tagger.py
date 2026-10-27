@@ -144,10 +144,43 @@ def local_base(name: str) -> str:
     return dst
 
 
+def rebuild_rotary_buffers(encoder: nn.Module) -> int:
+    """Recompute rotary tables that loading left uninitialised.
+
+    NorBERT4's custom attention (the path used without FlashAttention, i.e. on a V100) keeps its
+    rotary cos/sin tables in non-persistent buffers. With transformers 5 they are created on the
+    meta device and come back as uninitialised memory (some NaN), so the encoder returns NaN.
+    The tables are a pure function of the head size, the layer's base and the maximum length, so
+    rebuild them with the model's own formula: base 160000 for every `local_global_ratio`-th
+    layer, 10000 otherwise.
+
+    Returns:
+        The number of modules rebuilt (0 for encoders without such buffers).
+    """
+    n = 0
+    ratio = getattr(encoder.config, "local_global_ratio", 4)
+    for mod_name, mod in encoder.named_modules():
+        if not (hasattr(mod, "cos_matrix") and hasattr(mod, "sin_matrix")):
+            continue
+        m = re.search(r"layers\.(\d+)\.", mod_name)
+        layer = int(m.group(1)) if m else 0
+        theta = 160_000 if (layer + 1) % ratio == 0 else 10_000
+        head = mod.cos_matrix.shape[-1]
+        inv_freq = 1.0 / (theta ** (torch.arange(0, head, 2, dtype=torch.float32) / head))
+        pos = torch.arange(mod.cos_matrix.shape[-2], dtype=torch.float32)
+        emb = torch.einsum("n, d -> nd", pos, inv_freq)
+        emb = torch.cat([emb, emb], dim=-1).unsqueeze(0)
+        mod.cos_matrix = emb.cos().to(mod.cos_matrix.device)
+        mod.sin_matrix = emb.sin().to(mod.sin_matrix.device)
+        n += 1
+    return n
+
+
 class Tagger(nn.Module):
     def __init__(self, name: str):
         super().__init__()
         self.encoder = AutoModel.from_pretrained(local_base(name), trust_remote_code=True)
+        rebuild_rotary_buffers(self.encoder)
         h = self.encoder.config.hidden_size
         self.drop = nn.Dropout(0.1)
         self.head = nn.Linear(h, len(TYPES) * 3)
