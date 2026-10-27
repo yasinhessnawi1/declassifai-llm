@@ -72,6 +72,10 @@ _META_PATTERNS: Dict[str, "re.Pattern"] = {
         r"\b(?:inneholder|inneheld|omfatter|omfattar|har)\s+(?:ingen|inga)\s+(?:andre\s+|anna\s+|"
         r"ytterligere\s+|ytterlegare\s+)?(?:personopplysning\w*|personlige\s+opplysning\w*|personlege\s+opplysning\w*)",
         re.IGNORECASE),
+    # "Hun er 2 år gammel på dokumentets dato", "Dokumentets dato er 12.03.2025": the document speaking of itself
+    "document_date_phrase": re.compile(
+        r"\b(?:på|per|ved)\s+dokumentets\s+dato\b|\bdokumentets\s+dato\s+(?:er|var)\b|\bdato\s+for\s+dette\s+dokumentet\b",
+        re.IGNORECASE),
     # "Opplysningene er registrerte fakta som inngår i den administrative prosessen"
     "registered_facts_filler": re.compile(
         r"\bregistrerte?\s+fakta\s+som\s+(?:inngår|inngår|ligg|ligger)\b", re.IGNORECASE),

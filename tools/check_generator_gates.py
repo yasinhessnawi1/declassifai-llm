@@ -3804,6 +3804,21 @@ class _ReadingMock(MockBackend):
                 if clause:
                     words = clause.split()
                     text = text.rstrip() + " Det er også kjent at " + " ".join(words[::-1]) + "."
+            elif self.kind == "date_slot_identifier":
+                text = text.rstrip() + " Hun ble operert hausten 27069706725."
+            elif self.kind == "stray_date_header":
+                text = text.rstrip() + "\n\nDato: 12.03.2025\n\nVidere behandling skjer etter vanlige rutiner i saken."
+            elif self.kind == "document_date_phrase":
+                text = text.rstrip() + " Alle opplysningene gjelder på dokumentets dato."
+            elif self.kind == "animal_subject":
+                clause = next((line.split("|", 2)[2] for line in _manifest(prompt).splitlines()
+                               if line.startswith("CLAUSE_SEEDED|BEHAVIORAL_PATTERN|")), None)
+                if clause:
+                    text = text.replace("vedkommende " + clause, "hunden " + clause, 1)
+            elif self.kind == "vague_psychological" and people:
+                text = text.rstrip() + f" {people[0]} har hatt vansker med skoleprestasjonene og sosial interaksjon."
+            elif self.kind == "truncated_header":
+                text = "Navn: A\nFødselsnummer: 18-395814\n" + text
             elif self.kind == "repeated_paragraph":
                 first = text.strip().split("\n\n")[-1]
                 text = text.rstrip() + "\n\n" + first
@@ -3934,8 +3949,9 @@ def reading_pass_checks(taxonomy_index, clause_bank: dict, partition: dict) -> b
            {("FAMILY_RELATION", "Ektefellen til Agnes Ottesen, Daniel Hoel"), ("FAMILY_RELATION", "dottera til Ronny Hoel"),
             ("MARITAL_STATUS", "gift med Trine Vaage"), ("FAMILY_RELATION", "Søkerens mor, Ester Kolstad"),
             ("FAMILY_RELATION", "ektefellen Daniel Hoel")} <= kin
-           and not any("Samboeren" in m or "Anne" in m for _t, m in kin) and not any("mens" in m for _t, m in kin),
-           f"found={len(kin)} samboer_without_med_left_alone=True first_name_only_left_alone=True")
+           and ("MARITAL_STATUS", "Samboeren Ronny Hoel") in kin
+           and not any("Anne" in m for _t, m in kin) and not any("mens" in m for _t, m in kin),
+           f"found={len(kin)} samboer_with_a_person_is_marital_status=True first_name_only_left_alone=True")
 
     # -- the record defects -------------------------------------------------------------------------
     fd = review.field_value_defects
@@ -3992,6 +4008,64 @@ def reading_pass_checks(taxonomy_index, clause_bank: dict, partition: dict) -> b
            and out.get("DATE_OF_BIRTH") == ["1980"] and all(s in doc["text_input"] for v in out.values() for s in v),
            f"rules={sorted({c['rule'] for c in ch})}")
 
+    # -- later mentions of a fact: every mention, bare kin nouns, fax, street, animals, date slots --------------
+    orgs = ["Nordvind Logistikk AS", "Polaris AS", "Moss Bygg ASA"]
+    emp = {f["match"] for f in review.sweep_employment(
+        "Hun er ansatt hos Nordvind Logistikk AS. Han arbeider for Polaris AS og jobbet hos virksomheten «Moss Bygg ASA». "
+        "Fast ansatt i Moss Bygg ASA. Daglig leder i Polaris AS. Saken ble meldt av en ansatt hos Polaris AS. Han er ansatt hos Ukjent AS.",
+        [], orgs)}
+    report("every_employment_mention_is_labelled",
+           emp == {"ansatt hos Nordvind Logistikk AS", "arbeider for Polaris AS", "jobbet hos virksomheten «Moss Bygg ASA»",
+                   "Fast ansatt i Moss Bygg ASA", "Daglig leder i Polaris AS"},
+           f"found={sorted(emp)} unnamed_actor_and_unlabelled_employer_left_alone=True")
+    ties = {(f["label_type"], f["match"]) for f in review.sweep_kin(
+        "Hans samboer Ladan Abdullahi kom. Hun er samboar med Ladan Abdullahi. Hun er datter av Saif Al-Jabouri. Moren til hovedpersonen, Oda Rognes, kom. "
+        "Ektefellen din, Eldbjørg Vik, ringte. Espen Jacobsens far kom. Are Ruud er Aurora Aabergs ektefelle. Hunden er onkel til Erik Skogen.",
+        [], ["Ladan Abdullahi", "Saif Al-Jabouri", "Oda Rognes", "Eldbjørg Vik", "Espen Jacobsen", "Are Ruud", "Aurora Aaberg", "Erik Skogen"])}
+    report("every_kin_and_marital_tie_is_labelled",
+           {("MARITAL_STATUS", "Hans samboer Ladan Abdullahi"), ("MARITAL_STATUS", "samboar med Ladan Abdullahi"),
+            ("FAMILY_RELATION", "datter av Saif Al-Jabouri"), ("FAMILY_RELATION", "Moren til hovedpersonen, Oda Rognes"),
+            ("FAMILY_RELATION", "Ektefellen din, Eldbjørg Vik"), ("FAMILY_RELATION", "Espen Jacobsens far"),
+            ("FAMILY_RELATION", "Aurora Aabergs ektefelle")} <= ties and not any("Erik Skogen" in m for _t, m in ties),
+           f"found={len(ties)} animal_subject_left_alone=True")
+    bare = [f["match"] for f in review.sweep_bare_kin(
+        "Ektefellen er 61 år. Barnet har fødselsnummer 1. Faren for gjentakelse er stor. Foreldra saksopplysningar står her. "
+        "Far og mor bor sammen. Hunden er redd og barnet kom. Hennes eneste barn bor hos moren. Faren er dømt.", [])]
+    prot = review.sweep_bare_kin("Han valgte å ikke kommentere ektefellen sin.", [], [(0, 100)])
+    report("bare_kin_noun_is_family_relation",
+           set(bare) == {"Ektefellen", "Barnet", "moren", "Faren", "Far og mor", "Hennes eneste barn"} and not prot,
+           f"found={bare} danger_noun_animal_sentence_and_planted_negative_left_alone=True")
+    n12, c12, _p = review.apply_conventions(
+        "Faksnummer er 66027630 og telefon 22334455. Bor på Åsveien 75, 5006 Bergen. Boligen Åsveien 75 er stor. Hunden er onkel til Erik Skogen.",
+        {"PHONE": ["66027630", "22334455"], "ADDRESS": ["Åsveien 75, 5006 Bergen"], "FAMILY_RELATION": ["onkel til Erik Skogen"]})
+    report("fax_label_wins_street_mention_animal_subject",
+           n12.get("FAX_NUMBER") == ["66027630"] and n12.get("PHONE") == ["22334455"] and "Åsveien 75" in n12["ADDRESS"]
+           and "FAMILY_RELATION" not in n12, f"fax={n12.get('FAX_NUMBER')} address={n12.get('ADDRESS')}")
+    vague = [f["match"] for f in review.sweep_vague_psychological(
+        "Ola Nordmann har hatt vansker med skoleprestasjonene og sosial interaksjon. Ola Nordmann har vist tegn til utfordringer som krever profesjonell hjelp. "
+        "Ola Nordmann har hatt vansker med parkeringen.", [], ["Ola Nordmann"])]
+    report("vague_psychological_finding_is_health", vague == ["hatt vansker med skoleprestasjonene og sosial interaksjon",
+                                                              "vist tegn til utfordringer som krever profesjonell hjelp"], f"found={vague}")
+    report("date_slot_and_stray_date_header_are_defects",
+           len(review.identifier_in_date_slot("Operert hausten 27069706725. Sak i 2024361649 ble.")) == 2
+           and not review.identifier_in_date_slot("Konto 80643415236 og i 2024 kom han.")
+           and len(review.stray_date_headers("Navn: A\nDato: 1.1.2025\n\nDette er en lang setning som starter teksten i dokumentet.\n\nDato: 2.2.2025")) == 1,
+           "an identifier after hausten/i, and a Dato: line after prose, are found; the opening Dato: line is not")
+    cleaned, dropped = review.drop_defective_lines(
+        "Navn: Ola Nordmann\nFødselsnummer: 18-395814\nAdresse: [Adresse]\nDato: 03.03.2025\n\nDette er en lang setning som starter teksten i dokumentet.\n\nDato: 02.02.2025\nSaksnummer: ---\nSluttord her.",
+        ["03.03.2025"])
+    report("defective_header_lines_are_taken_out",
+           [d["reason"] for d in dropped] == ["truncated_id_value", "placeholder", "stray_date_header", "placeholder_value"]
+           and "Dato: 03.03.2025" in cleaned and "Sluttord her." in cleaned, f"removed={[d['reason'] for d in dropped]}")
+    kept_text, edits, blockers = review.strip_document_date_phrase("Hun er 2 år gammel på dokumentets dato. Hans dato er ny.", {"AGE": ["2 år gammel"]})
+    _t2, _e2, blockers2 = review.strip_document_date_phrase("Dokumentets dato er 12.03.2025.", {})
+    report("document_date_phrase_is_cut_or_blocks",
+           kept_text == "Hun er 2 år gammel. Hans dato er ny." and not blockers and blockers2,
+           f"cut={kept_text!r} other_form_blocks={bool(blockers2)}")
+    report("g16_catches_the_document_date_phrase",
+           bool(prose.meta_statements("Alle aldre gjelder på dokumentets dato.")) and not prose.meta_statements("Dokumentet er datert 12.03.2025."),
+           "the prompt's own words are refused in the text")
+
     # -- through the pipeline ------------------------------------------------------------------------
     public_figures = set(data.PUBLIC_FIGURES)
     place_names = {p for _c, p in data.POSTAL_PAIRS}
@@ -4015,8 +4089,7 @@ def reading_pass_checks(taxonomy_index, clause_bank: dict, partition: dict) -> b
     def first(st):
         return next((e["stage"] for e in st.gate_log if not e.get("ok")), None)
 
-    for kind, forced, stages in (("truncated_id", ["PERSON"], {"G18_record_defect"}),
-                                 ("born_after_document", ["PERSON"], {"G18_record_defect"}),
+    for kind, forced, stages in (("born_after_document", ["PERSON"], {"G18_record_defect"}),
                                  # an exact repeat is G12's, a reworded one G18's; either refuses the document
                                  ("repeated_paragraph", ["PERSON"], {"G12_repetition", "G18_record_defect"}),
                                  ("fax_as_phone", ["FAX_NUMBER"], {"G14_fax_cue"})):
@@ -4024,6 +4097,24 @@ def reading_pass_checks(taxonomy_index, clause_bank: dict, partition: dict) -> b
         firsts = [first(st) for st in sts]
         report(f"pipeline_rejects_{kind}", all(f in stages for f in firsts) and all(st.result.get("accepted") for st in sts),
                f"first_failures={firsts} accepted={[st.result.get('accepted') for st in sts]}")
+    for kind, forced, stages in (("date_slot_identifier", ["PERSON"], {"G18_record_defect"}),
+                                 ("animal_subject", ["BEHAVIORAL_PATTERN"], {"G18_animal_subject"})):
+        sts = run(kind, forced)
+        firsts = [first(st) for st in sts]
+        report(f"pipeline_rejects_{kind}", all(f in stages for f in firsts) and all(st.result.get("accepted") for st in sts),
+               f"first_failures={firsts} accepted={[st.result.get('accepted') for st in sts]}")
+    sts = run("document_date_phrase", ["PERSON"])
+    report("pipeline_cuts_the_document_date_phrase",
+           all(st.result.get("accepted") and "dokumentets dato" not in st.result["text"] for st in sts),
+           f"meta_removed={[bool(st.meta_removed) for st in sts]}")
+    for kind, gone in (("truncated_header", "18-395814"), ("truncated_id", "Fødselsnummer: 14"), ("stray_date_header", "Dato: 12.03.2025")):
+        sts = run(kind, ["PERSON"])
+        report(f"pipeline_takes_out_{kind}_instead_of_rewriting",
+               all(st.result.get("accepted") and st.attempt == 1 and gone not in st.result["text"] for st in sts),
+               f"attempts={[st.attempt for st in sts]}")
+    sts = run("vague_psychological", ["PERSON"])
+    vague_labels = [[sp for sp in st.result.get("output", {}).get("HEALTH", []) if sp.startswith("hatt vansker med skoleprestasjonene")] for st in sts]
+    report("pipeline_labels_a_vague_psychological_finding", all(vague_labels) and all(st.result.get("accepted") for st in sts), f"labels={vague_labels}")
     sts = run("restated", ["CRIMINAL", "HEALTH", "ECONOMIC_STATUS"])
     firsts = [first(st) for st in sts]
     report("pipeline_rejects_a_restated_clause", any(f == "G18_restatement" for f in firsts) and all(st.result.get("accepted") for st in sts),

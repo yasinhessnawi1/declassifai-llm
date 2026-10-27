@@ -264,7 +264,7 @@ def absence_wrapped_only(text: str, span: str) -> bool:
 
 # -- B20 / FAX_NUMBER ------------------------------------------------------------------------------
 
-_FAX_CUE_RE = re.compile(r"\b(?:fax|faks|telefaks|telefax)\b", re.IGNORECASE)
+_FAX_CUE_RE = re.compile(r"\b(?:fax|faks|telefaks|telefax)(?:nummer\w*)?\b", re.IGNORECASE)
 _CASE_CUE_RE = re.compile(r"(?:saksnummer|saknummer|saksnr|saknr|sak(?:s)?[ \t]+nr|referanse(?:nummer)?|vår ref|deres ref|journalnummer)\b[\w. ]{0,12}$",
                           re.IGNORECASE)
 
@@ -341,9 +341,10 @@ _KIN_STEMS = (
     r"niese|nevø|fetter|kusine|bestemor|bestefar|farmor|mormor|farfar|morfar|stefar|stemor|stesønn|steddatter"
 )
 _KIN_NOUN = rf"(?i:(?:{_KIN_STEMS})(?:en|n|a|et|ene)?)"
-_KIN_LEAD = (r"(?i:(?:(?:hans|hennes|hennar|deira|deres|sin|si|sitt|sine|[a-zæøå]{4,}ens)[ \t]+)?"
+_KIN_LEAD = (r"(?i:(?:(?:hans|hennes|hennar|deira|deres|sin|si|sitt|sine|din|di|ditt|dine|min|mi|mitt|mine|"
+             r"[a-zæøå]{4,}(?:ens|ets|ars))[ \t]+)?"
              r"(?:(?:tidligere|tidlegare|felles)[ \t]+)?)")
-_STATUS_WORD = r"(?i:gift|samboer|sambuar|forlovet|separert|skild|skilt|enke|enkemann)"
+_STATUS_WORD = r"(?i:gift|samboer|sambuar|samboar|samboende|sambuande|forlovet|separert|skild|skilt|enke|enkemann)"
 
 
 def _names_alternation(names: Iterable[str]) -> str:
@@ -351,14 +352,21 @@ def _names_alternation(names: Iterable[str]) -> str:
     return "|".join(re.escape(n) for n in ordered)
 
 
-def sweep_kin(text: str, covered: List[Tuple[int, int]], persons: Iterable[str]) -> List[dict]:
-    """Find kin and civil-status clauses that name a person of the document and are not yet labelled.
+_GENERIC_REFERENT = (r"(?:hovedpersonen|hovudpersonen|søkeren|søkjaren|søkjar|søker|pasienten|klienten|eleven|"
+                     r"vedkommende|den\s+mistenkte|den\s+siktede|mistenkte|siktede|saken|saka)")
+_POSSESSIVE_AFTER = r"(?:[ \t]+(?i:din|di|ditt|dine|hans|hennes|hennar|deira|deres|vår|vårt))?"
 
-    `ektefellen Astrid Knudsen`, `hennes ektemann, Lars Bergquist`, `dottera til Ronny Hoel`,
-    `ektefellen til Agnes Ottesen, Daniel Hoel` are FAMILY_RELATION through the name (the relationship
-    noun plus the named individual, possessive kept as the text prints it); `gift med X`, `skilt frå X`,
-    `samboer med X` are MARITAL_STATUS. The person is PERSON already; the clause nests it.
-    `samboeren X` without `med` is not labelled: whether it is a status word or a partner noun is not settled.
+
+def sweep_kin(text: str, covered: List[Tuple[int, int]], persons: Iterable[str]) -> List[dict]:
+    """Find kin and civil-status ties to a person that are not yet labelled.
+
+    FAMILY_RELATION: `ektefellen Astrid Knudsen`, `hennes ektemann, Lars Bergquist`, `dottera til Ronny Hoel`,
+    `datter av X`, `ektefellen til Agnes Ottesen, Daniel Hoel`, `moren til hovedpersonen, Oda Rognes`,
+    `ektefellen din, Eldbjørg Vik`, `Espen Jacobsens far`, `barnets mor`, `sønnen til hovedpersonen`: the
+    relationship noun with the possessive the text prints, through the person it ties. MARITAL_STATUS: `gift
+    med X`, `skilt frå X`, `samboer med X`, `samboende med X`, and a partner noun with the person (`hans
+    samboer X`, `Din samboer, X`), since `samboer` is a status word. The person is PERSON already; the clause
+    nests it.
 
     Args:
         text: The document.
@@ -372,9 +380,16 @@ def sweep_kin(text: str, covered: List[Tuple[int, int]], persons: Iterable[str])
     if not names:
         return []
     name = rf"(?:{names})(?![\wæøåÆØÅ])"
+    owner = rf"(?:{names})s"
+    joiner = r"[ \t]+(?i:til|av)[ \t]+"
     kin_re = re.compile(
-        rf"\b{_KIN_LEAD}{_KIN_NOUN}(?![\wæøåÆØÅ])(?:[ \t]+(?i:til)[ \t]+(?P<obj>{name}))?(?:,?[ \t]+(?P<who>{name}))?")
-    status_re = re.compile(rf"\b{_STATUS_WORD}[ \t]+(?:med|frå|fra|etter)[ \t]+(?P<who>{name})")
+        rf"\b{_KIN_LEAD}{_KIN_NOUN}(?![\wæøåÆØÅ]){_POSSESSIVE_AFTER}"
+        rf"(?:{joiner}(?P<obj>{name}|(?i:{_GENERIC_REFERENT})(?![\wæøåÆØÅ])))?(?:,?[ \t]+(?P<who>{name}))?")
+    owned_re = re.compile(rf"\b(?:{owner})[ \t]+{_KIN_NOUN}(?![\wæøåÆØÅ])")
+    partner_re = re.compile(
+        rf"\b{_KIN_LEAD}(?i:samboer|sambuar|samboar)(?i:en)?(?![\wæøåÆØÅ]){_POSSESSIVE_AFTER}[ \t]*,?[ \t]*(?P<who>{name})")
+    status_re = re.compile(
+        rf"\b{_STATUS_WORD}[ \t]+(?:med|frå|fra|etter)[ \t]+(?P<who>{name})")
     candidates = []
     for m in kin_re.finditer(text):
         if not (m.group("obj") or m.group("who")):
@@ -382,18 +397,171 @@ def sweep_kin(text: str, covered: List[Tuple[int, int]], persons: Iterable[str])
         noun = re.search(rf"{_KIN_NOUN}", m.group(0))
         if noun and noun.group(0).lower().startswith(("samboer", "sambuar")):
             continue
-        end = m.end()
-        candidates.append((m.start(), end, "FAMILY_RELATION", "kin_clause"))
+        candidates.append((m.start(), m.end(), "FAMILY_RELATION", "kin_clause"))
+    for m in owned_re.finditer(text):
+        candidates.append((m.start(), m.end(), "FAMILY_RELATION", "kin_clause"))
+    for m in partner_re.finditer(text):
+        candidates.append((m.start(), m.end(), "MARITAL_STATUS", "civil_status_clause"))
     for m in status_re.finditer(text):
         candidates.append((m.start(), m.end(), "MARITAL_STATUS", "civil_status_clause"))
     findings, taken = [], []
     for start, end, etype, pattern in sorted(candidates, key=lambda c: (c[0], -(c[1] - c[0]))):
         if gates._is_covered(start, end, covered) or gates._overlaps(start, end, taken):
             continue
+        if animal_is_subject_at(text, start):
+            continue
         taken.append((start, end))
         findings.append({"pattern": pattern, "match": text[start:end], "start": start, "end": end,
                          "action": "label", "label_type": etype})
     return findings
+
+
+# -- every mention of a role and its employer ----------------------------------------------------------------
+
+_EMPLOYMENT_NOUN = (r"(?i:(?:(?:fast|midlertidig|nyleg|nylig)[ \t]+)?(?:ansatt|tilsett|tilsatt|arbeidstaker|arbeidstakar)"
+                    r"|daglig[ \t]+leder|dagleg[ \t]+leiar|eier|eigar|innehaver|innehavar|styreleder|styreleiar)")
+_EMPLOYMENT_VERB = r"(?i:arbeider|arbeidar|arbeidet|arbeidde|jobber|jobbar|jobbet|jobba)"
+_EMPLOYER_GENERIC = r"(?:(?i:virksomheten|firmaet|selskapet|bedrifta|bedriften|verksemda)[ \t]+)?"
+
+
+def sweep_employment(text: str, covered: List[Tuple[int, int]], orgs: Iterable[str]) -> List[dict]:
+    """Every mention of a role or an employment verb with its attached employer, not only the first (B12).
+
+    `ansatt hos X`, `tilsett i X`, `arbeidstakar hos X`, `daglig leder i X`, `arbeider for X`, `jobbet hos X`
+    are EMPLOYMENT through the organisation (`ansatt hos virksomheten «X»` keeps the quotes), with the
+    organisation nested. The organisation has to be one the document labels; a role of an unnamed actor
+    (`en ansatt hos X`) is not labelled. The lead `er`/`var` is not part of the span (B1).
+    """
+    ordered = sorted({o for o in orgs if o}, key=len, reverse=True)
+    if not ordered:
+        return []
+    org = "|".join(re.escape(o) for o in ordered)
+    employer = rf"{_EMPLOYER_GENERIC}(?:«(?:{org})»|\"(?:{org})\"|(?:{org}))(?![\wæøåÆØÅ])"
+    rx_noun = re.compile(rf"(?<![\wæøåÆØÅ]){_EMPLOYMENT_NOUN}[ \t]+(?i:hos|i|ved|for|på|av)[ \t]+{employer}")
+    rx_verb = re.compile(rf"(?<![\wæøåÆØÅ]){_EMPLOYMENT_VERB}[ \t]+(?i:hos|for|i|ved)[ \t]+{employer}")
+    findings, taken = [], []
+    for pattern, rx in (("employment_with_employer", rx_noun), ("employment_verb_with_employer", rx_verb)):
+        for m in rx.finditer(text):
+            before = text[max(0, m.start() - 30):m.start()]
+            article = _INDEFINITE_RE.search(before)
+            if article and (article.group(1) or "").lower() not in _PREDICATIVE:
+                continue
+            if gates._is_covered(m.start(), m.end(), covered) or gates._overlaps(m.start(), m.end(), taken):
+                continue
+            taken.append((m.start(), m.end()))
+            findings.append({"pattern": pattern, "match": m.group(0), "start": m.start(), "end": m.end(),
+                             "action": "label", "label_type": "EMPLOYMENT"})
+    return findings
+
+
+# -- a bare kin noun is FAMILY_RELATION ---------------------------------------------------------------------------
+
+_BARE_KIN = (r"ektefellen|ektemannen|konen|kona|moren|mora|faren|fara|sønnen|sonen|datteren|dottera|dotteren|"
+             r"søsteren|systera|broren|barnet|ektefellene|foreldrene|foreldra|besteforeldrene")
+_BARE_KIN_AFTER = {
+    "er", "var", "har", "hadde", "bor", "bur", "ble", "vart", "blei", "skal", "kan", "vil", "må", "og", "eller", "men",
+    "som", "til", "av", "i", "på", "med", "hans", "hennes", "hennar", "deira", "deres", "sin", "si", "sitt", "ikke",
+    "ikkje", "også", "òg", "fikk", "fekk", "ønsker", "ynskjer", "oppgir", "opplyser", "blir", "blei", "får", "får",
+    "fra", "frå", "mellom", "etter", "før", "nevnes", "samtykker", "arbeider", "jobber", "arbeidar", "jobbar",
+    "bekrefter", "bekrefta", "mottar", "får", "står", "står", "står", "d", "din", "di", "ditt", "dine", "mens", "medan",
+    "hvor", "kor", "når", "da", "då", "samt", "at",
+}
+_ANIMAL_RE = re.compile(
+    r"\b(?:hund(?:en|er|ene)?|katt(?:en|er|ene)?|dyr(?:et|a|ene)?|hest(?:en|er|ene)?|ku(?:a|er)?|kyr|sau(?:en|er|ene)?|"
+    r"valp(?:en)?|kjæledyr(?:et)?|fugl(?:en)?|høn(?:a|er|ene)?|høne(?:ne)?|gris(?:en|er)?)\b", re.IGNORECASE)
+
+
+def sweep_bare_kin(text: str, covered: List[Tuple[int, int]], protected: Sequence[Tuple[int, int]] = ()) -> List[dict]:
+    """A bare kin noun in the definite form (`ektefellen`, `barnet`, `faren`, `foreldra`) is FAMILY_RELATION.
+
+    Only genuine kin references are labelled: the noun must be followed by punctuation, the end, or a
+    word that continues a clause about the person (`faren for gjentakelse` is a danger, `foreldra
+    saksopplysningar` is no kin), the sentence must not be about an animal, and a planted near-miss
+    sentence (`protected` intervals) is never touched. `far og mor` as a pair is one span.
+    """
+    findings, taken = [], []
+
+    def emit(start: int, end: int, pattern: str) -> None:
+        if gates._is_covered(start, end, covered) or gates._overlaps(start, end, taken) or gates._overlaps(start, end, list(protected)):
+            return
+        sentence = text[max(0, start - 120):end + 60]
+        if _ANIMAL_RE.search(re.split(r"[.!?\n]", text[max(0, start - 120):start])[-1] + text[start:end]):
+            return
+        taken.append((start, end))
+        findings.append({"pattern": pattern, "match": text[start:end], "start": start, "end": end,
+                         "action": "label", "label_type": "FAMILY_RELATION"})
+        del sentence
+
+    for m in re.finditer(rf"(?<![\wæøåÆØÅ\-])(?i:{_BARE_KIN})(?![\wæøåÆØÅ\-])", text):
+        after = re.match(r"[ \t]*([\wæøåÆØÅ]+)?", text[m.end():m.end() + 30])
+        nxt = (after.group(1) or "").lower() if after else ""
+        glued = text[m.end():m.end() + 1] in ".,;:!?)»\"'" or text[m.end():m.end() + 1] in ("", "\n") or text[m.end():m.end() + 1].isspace() and not nxt
+        if not (glued or nxt in _BARE_KIN_AFTER):
+            continue
+        emit(m.start(), m.end(), "bare_kin_noun")
+    for m in re.finditer(r"(?<![\wæøåÆØÅ])(?i:far[ \t]+og[ \t]+mor|mor[ \t]+og[ \t]+far)(?![\wæøåÆØÅ])", text):
+        emit(m.start(), m.end(), "bare_kin_noun")
+    for m in re.finditer(r"(?<![\wæøåÆØÅ])(?i:(?:hans|hennes|hennar|deira|deres|sine|sin)[ \t]+(?:(?:eneste|felles)[ \t]+)?"
+                         r"(?:\d+|ett|ei|to|tre|fire|fem|seks)?[ \t]*barn)(?![\wæøåÆØÅ])", text):
+        emit(m.start(), m.end(), "bare_kin_noun")
+    return findings
+
+
+_ANIMAL_SUBJECT_BEFORE_RE = re.compile(
+    rf"(?:{_ANIMAL_RE.pattern})(?:[ \t]+[\wæøåÆØÅ]+){{0,3}}[ \t]*$", re.IGNORECASE)
+_PERSON_TYPE_CLAUSES = ("BEHAVIORAL_PATTERN", "FAMILY_RELATION")
+
+
+def animal_is_subject_at(text: str, start: int) -> bool:
+    """Whether the words just before `start` (same sentence) are an animal and at most three more words."""
+    prefix = re.split(r"[.!?;,:\n]", text[max(0, start - 80):start])[-1]
+    return bool(_ANIMAL_SUBJECT_BEFORE_RE.search(prefix))
+
+
+def animal_subject_only(text: str, span: str) -> bool:
+    """Whether every occurrence of a person-type clause has an animal for its subject (`hunden er onkel til X`)."""
+    spots = occurrences(text, span)
+    return bool(spots) and all(animal_is_subject_at(text, a) for a, _b in spots)
+
+
+# -- a vague psychological finding about a named person is HEALTH ---------------------------------------------------
+
+_VAGUE_PSYCH_RE = re.compile(
+    r"(?i:(?:hatt|opplever|opplevd|(?:vist|viser)[ \t]+tegn[ \t]+til|sliter[ \t]+med)[ \t]+"
+    r"(?:vansker|vanskar|utfordringer|utfordringar)[ \t]+(?:med|knyttet[ \t]+til|knytt[ \t]+til|som[ \t]+krever|som[ \t]+krev)"
+    r"[ \t]+[^.,;:\n]{3,90}?)(?=[.,;:\n]|$|[ \t]+og[ \t]+(?:at|det|han|hun|ho)\b)")
+_PSYCHOSOCIAL = re.compile(r"(?i)sosial|emosjon|psykisk|psykiske|mental|skoleprestasjon|skuleprestasjon|trivsel|"
+                           r"profesjonell[ \t]+hjelp|konsentrasjon|følelses|stress")
+
+
+def sweep_vague_psychological(text: str, covered: List[Tuple[int, int]], persons: Iterable[str]) -> List[dict]:
+    """`hatt vansker med skoleprestasjonene og sosial interaksjon` about a named person is HEALTH.
+
+    The sentence has to name a person of the document before the finding, and the finding has to name
+    a psychosocial matter; anything vaguer than that is left alone.
+    """
+    people = [p for p in persons if " " in p]
+    findings = []
+    for m in _VAGUE_PSYCH_RE.finditer(text):
+        if not _PSYCHOSOCIAL.search(m.group(0)) or gates._is_covered(m.start(), m.end(), covered):
+            continue
+        sentence_start = max(text.rfind(".", 0, m.start()), text.rfind("\n", 0, m.start())) + 1
+        if not any(p in text[sentence_start:m.start()] or p.split()[-1] in text[sentence_start:m.start()] for p in people):
+            continue
+        findings.append({"pattern": "vague_psychological_finding", "match": m.group(0), "start": m.start(),
+                         "end": m.end(), "action": "label", "label_type": "HEALTH"})
+    return findings
+
+
+def sweep_mentions(text: str, output: Dict[str, List[str]], protected: Sequence[Tuple[int, int]] = ()) -> List[dict]:
+    """Findings of the sweeps that label further mentions of facts the document already states."""
+    covered = gates._covered_intervals(text, [s for spans in output.values() for s in spans])
+    persons = output.get("PERSON", [])
+    found = sweep_kin(text, covered, persons)
+    found += gates._without_overlaps(sweep_employment(text, covered, output.get("ORGANIZATION", [])), found)
+    found += gates._without_overlaps(sweep_bare_kin(text, covered, protected), found)
+    found += gates._without_overlaps(sweep_vague_psychological(text, covered, persons), found)
+    return found
 
 
 def kin_self_references(text: str, persons: Iterable[str]) -> List[str]:
@@ -569,6 +737,115 @@ def two_national_ids_for_one_person(text: str, persons: Iterable[str], national_
             for n, ids in owner_ids.items() if len(ids) > 1]
 
 
+_DATE_SLOT_ID_RE = re.compile(
+    r"(?<![\wæøåÆØÅ])(?:i|sidan|siden|frå|fra|før|etter|innen|innan|hausten|høsten|våren|sommeren|sommaren|vinteren|datert)"
+    r"[ \t:]+\**(?P<id>\d{9,})(?!\d)", re.IGNORECASE)
+_FIELD_LINE_ANY = re.compile(r"^[ \t*\-•#]*\**[A-ZÆØÅ][^:\n]{0,30}\**\s*:")
+_DATE_HEADER_RE = re.compile(r"^[ \t*\-•]*\**Dato\**\s*:", re.IGNORECASE)
+
+
+def identifier_in_date_slot(text: str) -> List[dict]:
+    """A long digit run where a year or a date belongs: `hausten 27069706725`, `i 2024361649 ble ...`."""
+    return [{"code": "identifier_in_a_date_slot", "match": text[max(0, m.start() - 10):m.end()]}
+            for m in _DATE_SLOT_ID_RE.finditer(text)]
+
+
+def stray_date_headers(text: str) -> List[dict]:
+    """A `Dato:` field line after the document has started running prose (only the opening block has one)."""
+    out, prose = [], False
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if _DATE_HEADER_RE.match(line) and prose:
+            out.append({"code": "stray_date_header", "match": stripped[:60]})
+        if not _FIELD_LINE_ANY.match(line) and len(stripped) >= 40:
+            prose = True
+    return out
+
+
+_DOCUMENT_DATE_PHRASE_RE = re.compile(r"[ \t]+(?:på|per|ved)[ \t]+dokumentets[ \t]+dato\b", re.IGNORECASE)
+_DOCUMENT_DATE_WORDS_RE = re.compile(r"\bdokumentets[ \t]+dato\b|\bdato[ \t]+for[ \t]+dette[ \t]+dokumentet\b", re.IGNORECASE)
+
+
+def strip_document_date_phrase(text: str, output: Dict[str, List[str]]) -> Tuple[str, List[dict], List[dict]]:
+    """Cut ` på dokumentets dato` out of a finished text, where no label runs through it.
+
+    The phrase is the prompt's wording leaking into the document. Removing it is a text edit that leaves
+    every label a substring (checked): if a label occurrence overlaps the phrase, or the words stay
+    in another form, the text is returned unchanged with a blocker so the caller can drop the document.
+
+    Returns:
+        `(new text, edits as {old, new}, blockers)`.
+    """
+    spans = [iv for spans_ in output.values() for s in spans_ for iv in occurrences(text, s)]
+    cuts, blockers = [], []
+    for m in _DOCUMENT_DATE_PHRASE_RE.finditer(text):
+        if gates._overlaps(m.start(), m.end(), spans):
+            blockers.append({"code": "document_date_phrase_inside_a_label", "match": m.group(0).strip()})
+        else:
+            cuts.append((m.start(), m.end()))
+    if blockers:
+        return text, [], blockers
+    new, last = [], 0
+    for a, b in cuts:
+        new.append(text[last:a])
+        last = b
+    new.append(text[last:])
+    result = "".join(new)
+    rest = _DOCUMENT_DATE_WORDS_RE.search(result)
+    if rest:
+        return text, [], [{"code": "document_date_phrase", "match": rest.group(0)}]
+    edits = [{"old": text[max(0, a - 25):b + 3].replace("\n", " "), "new": text[max(0, a - 25):a].replace("\n", " ") + text[b:b + 3].replace("\n", " ")}
+             for a, b in cuts]
+    if any(s not in result for spans_ in output.values() for s in spans_):
+        return text, [], [{"code": "document_date_phrase_inside_a_label", "match": "label lost"}]
+    return result, edits, []
+
+
+def drop_defective_lines(text: str, protected: Sequence[str], *, allow_date_header: bool = True) -> Tuple[str, List[dict]]:
+    """Delete the field lines that make a text defective and hold nothing the labels need.
+
+    The cheapest repair for a record defect is to take the line out: a header `Fødselsnummer: 18-395814`
+    with a cut or invented number, `Adresse: [Adresse]`, `Saksnummer: ---`, `Adresse: 12345 Oslo`, or a
+    `Dato:` line once prose has started (or anywhere, when `allow_date_header` is false). A line that
+    holds a planted string is never deleted, so no label is lost; the caller's gates then run on what
+    is left, and a defect that sits in running prose is still found and still rejects.
+
+    Args:
+        text: A document or section.
+        protected: Every planted string the text must keep.
+        allow_date_header: Whether a `Dato:` line before the first prose line is fine.
+
+    Returns:
+        `(text without the lines, [{line, reason}])`.
+    """
+    lines = text.split("\n")
+    keep, removed, prose = [], [], False
+    for line in lines:
+        stripped = line.strip()
+        reason = None
+        if stripped and _FIELD_LINE_ANY.match(line) and not any(p and p in line for p in protected):
+            for m in _ID_LABEL_RE.finditer(line):
+                if len(re.sub(r"\D", "", m.group("value").rstrip(" .-/"))) != 11:
+                    reason = "truncated_id_value"
+            if reason is None and not gates.gate_placeholders(line)[0]:
+                reason = "placeholder"
+            if reason is None and any(rx.search(line) for _k, rx in _PLACEHOLDER_VALUE_RES):
+                reason = "placeholder_value"
+            if reason is None and _DATE_HEADER_RE.match(line) and (prose or not allow_date_header):
+                reason = "stray_date_header"
+        if reason:
+            removed.append({"line": stripped[:80], "reason": reason})
+            continue
+        if stripped and not _FIELD_LINE_ANY.match(line) and len(stripped) >= 40:
+            prose = True
+        keep.append(line)
+    if not removed:
+        return text, []
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(keep)), removed
+
+
 def document_defects(text: str, *, persons: Iterable[str] = (), national_ids: Iterable[str] = (),
                      document_date: Optional[datetime.date] = None) -> List[dict]:
     """Every record defect that makes a document untrustworthy as a whole (empty list: none).
@@ -585,6 +862,8 @@ def document_defects(text: str, *, persons: Iterable[str] = (), national_ids: It
     defects += impossible_birth_dates(text, document_date, national_ids)
     defects += two_national_ids_for_one_person(text, persons, list(national_ids))
     defects += [{"code": "kin_clause_object_is_subject", "match": m} for m in kin_self_references(text, persons)]
+    defects += identifier_in_date_slot(text)
+    defects += stray_date_headers(text)
     return defects
 
 
@@ -725,6 +1004,17 @@ def apply_conventions(text: str, output: Output, *, birth_forms: Optional[Set[st
             _add(out, verdict, value)
             change("FAX_NUMBER", value, value, "fax_needs_a_fax_label", verdict)
 
+    # 2b. under a fax label a number is FAX_NUMBER, whatever type it was planned as
+    for value in list(out.get("PHONE", [])):
+        spots = occurrences(text, value)
+        cues = [fax_cue_before(text, a) for a, _b in spots]
+        if spots and all(cues):
+            _remove(out, "PHONE", value)
+            _add(out, "FAX_NUMBER", value)
+            change("PHONE", value, value, "fax_label_wins_over_phone", "FAX_NUMBER")
+        elif any(cues):
+            problems.append({"code": "fax_label_on_some_occurrences", "match": value})
+
     # 3. a date after a birth cue is DATE_OF_BIRTH
     for date in list(out.get("DATE_TIME", [])):
         spots = occurrences(text, date)
@@ -757,6 +1047,20 @@ def apply_conventions(text: str, output: Output, *, birth_forms: Optional[Set[st
             _remove(out, "LOCATION", span)
             change("LOCATION", span, None, "no_place_name_inside_an_organisation_name")
 
+    # 4c. a planned street address is labelled wherever it is repeated without its postal code and place
+    for address in list(out.get("ADDRESS", [])):
+        m = re.match(r"(?P<street>[^,\n]*?[A-Za-zæøåÆØÅ]\s\d+[A-Za-z]?)\s*,\s*\d{4}\b", address)
+        if not m:
+            continue
+        street = m.group("street")
+        if street in out.get("ADDRESS", []):
+            continue
+        whole = occurrences(text, address)
+        bare = [a for a, b in occurrences(text, street) if not any(lo <= a and b <= hi for lo, hi in whole)]
+        if bare:
+            _add(out, "ADDRESS", street)
+            change("ADDRESS", None, street, "street_address_mention")
+
     # 5. roles of unnamed actors and absent findings are not labelled
     for span in list(out.get("EMPLOYMENT", [])):
         if unnamed_role_only(text, span):
@@ -767,6 +1071,13 @@ def apply_conventions(text: str, output: Output, *, birth_forms: Optional[Set[st
             if absence_wrapped_only(text, span):
                 _remove(out, etype, span)
                 change(etype, span, None, "absence_is_not_a_finding")
+
+    # 5b. an animal is no subject of a person-type clause
+    for etype in _PERSON_TYPE_CLAUSES:
+        for span in list(out.get(etype, [])):
+            if animal_subject_only(text, span):
+                _remove(out, etype, span)
+                change(etype, span, None, "animal_is_not_the_subject_of_a_person_clause")
 
     # 6. AGE runs through gammel/gamle/gammal
     for span in list(out.get("AGE", [])):
@@ -801,10 +1112,9 @@ def apply_conventions(text: str, output: Output, *, birth_forms: Optional[Set[st
     return out, changes, problems
 
 
-def sweep_text(text: str, output: Output) -> List[dict]:
+def sweep_text(text: str, output: Output, protected: Sequence[Tuple[int, int]] = ()) -> List[dict]:
     """Findings of the sweeps that need only the text and its labels: ages, years, birth years, kin clauses."""
     covered = gates._covered_intervals(text, [s for spans in output.values() for s in spans])
     found = gates.sweep_ages(text, covered) + gates.sweep_birth_years(text, covered) + gates.sweep_years(text, covered)
     found = gates._without_overlaps(found, [])
-    kin = sweep_kin(text, covered, output.get("PERSON", []))
-    return found + gates._without_overlaps(kin, found)
+    return found + gates._without_overlaps(sweep_mentions(text, output, protected), found)

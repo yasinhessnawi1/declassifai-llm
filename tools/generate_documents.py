@@ -2117,7 +2117,7 @@ def _subject_line(record: Record) -> str:
         f"Hovedpersonen er {person.full_name}, {gender_word}, {person.age(record.today)} år. "
         f"Omtal hovedpersonen med pronomenene {_PRONOUNS[(person.gender, record.form)]}"
         + (" – aldri «han»." if person.gender == "F" else " – aldri «hun»/«ho».")
-        + " Alle aldre i teksten gjelder på dokumentets dato."
+        + " Alle aldre i teksten gjelder den dagen dokumentet er skrevet; skriv aldri ordene «dokumentets dato»."
     )
     author = next((p for p in record.parties if p.role == "author"), None)
     if record.signatory_role and author:
@@ -2215,6 +2215,15 @@ _NO_RESTATEMENT_RULE = (
     "med andre ord (ikke «hun er dømt for ...» i en vurdering når «dømt for ...» allerede står i bakgrunnen, "
     "og ikke «han har et helseproblem» som oppsummering av en diagnose). Senere i teksten omtaler du bare "
     "personen ved navn eller pronomen, uten å si forholdet en gang til.")
+
+
+# A "Dato:" field belongs to the opening block only, the words "dokumentets dato" are the prompt's, not the
+# document's, a number never stands where a date belongs, and an animal has no conduct pattern or kin.
+_DOCUMENT_SHAPE_RULE = (
+    "En linje «Dato:» kan bare stå i identifikasjonsblokken øverst, aldri midt i teksten. Skriv aldri ordene "
+    "«dokumentets dato». Et nummer (fødselsnummer, kontonummer eller annet) står aldri der en dato eller et årstall "
+    "hører hjemme. Dyr omtales bare med dyrets egne opplysninger: et dyr har ikke noe atferdsmønster og er ikke i "
+    "slekt med noen (en hund er ikke onkel til noen).")
 
 
 # With one or two planned values the model has little to write about and fills the gap with a form:
@@ -2358,6 +2367,7 @@ def _prompt_rules(record: Record, planned_types: Set[str], marked: bool, *,
             "én, og gjenta ingen av dem.")
     if any(pv.value_kind == "clause" for pv in listed):
         rules.append(_NO_RESTATEMENT_RULE)
+    rules.append(_DOCUMENT_SHAPE_RULE)
     where = "denne delen" if section else "dette dokumentet"
     if "CASE_NUMBER" not in planned_types:
         rules.append(f"{where.capitalize()} har ikke noe saksnummer og ingen referanse. Skriv ingen linje "
@@ -3140,6 +3150,11 @@ def evaluate_candidate(
 
     if not finished:
         return fail("G10_truncated", "generation hit the token budget before end of sequence")
+    if state.section_plan is None:
+        clean_text, dropped_lines = review.drop_defective_lines(clean_text, _document_literals(record) + [
+            span for spans in marked_spans.values() for span in spans])
+        if dropped_lines:
+            state.gate_log.append({**stage_tag, "stage": "defective_lines_dropped", "ok": True, "detail": dropped_lines})
     placeholders_ok, placeholder_hits = gates.gate_placeholders(clean_text)
     if not placeholders_ok:
         return fail("G0_placeholder", placeholder_hits)
@@ -3159,16 +3174,6 @@ def evaluate_candidate(
     if not repetition_ok:
         return fail("G12_repetition", {"repeat_8gram_share": repetition,
                                        "threshold": config.repetition_threshold})
-    # G18: a record defect makes the whole document untrustworthy, whatever its labels say: a truncated
-    # or filler field value, a repeated paragraph, a birth date on or after the document's date, two
-    # fødselsnummer for one person, a kin clause whose object is its own subject.
-    defects = review.document_defects(
-        clean_text, persons=[p.person.full_name for p in record.parties],
-        national_ids=[pv.value for pv in record.planned if pv.type == "NATIONAL_ID" and pv.value],
-        document_date=record.today)
-    if defects:
-        return fail("G18_record_defect", defects)
-
     literal_values = [
         pv.value for pv in record.planned
         if pv.value is not None and (pv.value_kind == "value" or pv.strategy == "seeded")
@@ -3234,6 +3239,16 @@ def evaluate_candidate(
         + [(etype, span) for etype, spans in marked_spans.items() for span in spans])
     if restated:
         return fail("G18_restatement", restated)
+
+    # G18: a record defect makes the whole document untrustworthy, whatever its labels say: a truncated
+    # or filler field value, a repeated paragraph, a birth date on or after the document's date, two
+    # fødselsnummer for one person, a kin clause whose object is its own subject.
+    defects = review.document_defects(
+        clean_text, persons=[p.person.full_name for p in record.parties],
+        national_ids=[pv.value for pv in record.planned if pv.type == "NATIONAL_ID" and pv.value],
+        document_date=record.today)
+    if defects:
+        return fail("G18_record_defect", defects)
 
     names_to_check = [p.person.full_name for p in record.parties]
     g3_ok, g3_hits = gates.gate_name_collision(names_to_check, clean_text, public_figures, place_names, agency_names)
@@ -3337,15 +3352,19 @@ def evaluate_candidate(
             if f["action"] == "label" and f["match"] not in output.get("EMPLOYMENT", []):
                 output.setdefault("EMPLOYMENT", []).append(f["match"])
                 labelled.append({"type": "EMPLOYMENT", "text": f["match"], "pattern": f["pattern"]})
-    # Kin and civil-status clauses that name a person of the document (`ektefellen Astrid Knudsen`,
+    # Kin, marital and employer mentions and bare kin nouns (`ektefellen Astrid Knudsen`, `ansatt hos X`,
     # `gift med Trine Vaage`) are FAMILY_RELATION / MARITAL_STATUS with the person nested.
     if not no_subject:
-        kin_findings = review.sweep_kin(
-            clean_text, gates._covered_intervals(clean_text, [v for vals in output.values() for v in vals]),
-            output.get("PERSON", []))
+        kin_findings = review.sweep_mentions(clean_text, output, gates._covered_intervals(clean_text, negative_texts))
         for f in kin_findings:
             output.setdefault(f["label_type"], []).append(f["match"])
             labelled.append({"type": f["label_type"], "text": f["match"], "pattern": f["pattern"]})
+    # An animal is no subject of a person-type clause: a text that says `hunden er onkel til X` is garbled, and
+    # the label would be wrong whichever way it is read, so the document is written again.
+    animal = [{"type": t, "span": sp} for t in review._PERSON_TYPE_CLAUSES for sp in output.get(t, [])
+              if review.animal_subject_only(clean_text, sp)]
+    if animal:
+        return fail("G18_animal_subject", animal)
     # The label conventions of docs/ANNOTATION_SPEC.md that need only the text and the labels.
     output, convention_changes, convention_problems = review.apply_conventions(
         clean_text, output, birth_forms=dob_forms)
@@ -3462,6 +3481,12 @@ def evaluate_section(
 
     text, heading_problems = sections_mod.normalise_section(raw_text, section.heading)
     text, meta_ok, meta_hits = _drop_meta_statements(state, k, text, _document_literals(record))
+    # A header line with a cut, filler or invented value is taken out rather than the section written again.
+    text, dropped_lines = review.drop_defective_lines(text, _document_literals(record), allow_date_header=(k == 0))
+    if dropped_lines:
+        entry = {**tag, "stage": "defective_lines_dropped", "ok": True, "detail": dropped_lines}
+        state.gate_log.append(entry)
+        section.log.append(entry)
     section.draft = text
     if not finished:
         return fail("G10_truncated", "generation hit the token budget before end of sequence")
@@ -3521,7 +3546,10 @@ def evaluate_section(
                  "detail": {"missing_values": g2_missing, "missing_marked_types": missing_marks}}
         state.gate_log.append(entry)
         section.log.append(entry)
-        if (not missing_marks and len(g2_missing) <= config.repair_max_missing
+        # A section lists up to seven items, so two missing is the same share as a quarter of the
+        # list; the allowance follows the list, as a whole document's does, up to four.
+        allowance = min(4, max(config.repair_max_missing, (len(literals) + len(negative_texts)) // 2))
+        if (not missing_marks and len(g2_missing) <= allowance
                 and section.repairs < config.max_repairs):
             return "repair", g2_missing
         return "retry", None
@@ -5190,7 +5218,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sample-dump-n", type=int, default=10)
     parser.add_argument("--force-types", default="", help="comma-separated types to force into every record")
     parser.add_argument("--batch-size", type=int, default=4, help="prompts per backend generate() call")
-    parser.add_argument("--max-repairs", type=int, default=1,
+    parser.add_argument("--max-repairs", type=int, default=2,
                         help="targeted repair passes per attempt when G2 finds 1-2 missing values")
     parser.add_argument("--rare-force-share", type=float, default=0.5,
                         help="share of documents that get one scheduled rare type (Section 5), "

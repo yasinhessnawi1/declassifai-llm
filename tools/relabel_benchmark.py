@@ -98,6 +98,9 @@ def document_date(meta: dict) -> Optional[datetime.date]:
 def relabel_document(doc: dict, meta: dict) -> Tuple[Optional[dict], List[dict], List[dict], List[dict]]:
     """Relabel one document. Returns `(new doc or None when dropped, changes, unresolved, defects)`."""
     text, output = doc["text_input"], doc.get("output") or {}
+    text, text_edits, blockers = review.strip_document_date_phrase(text, output)
+    if blockers:
+        return None, [], [], blockers
     persons = output.get("PERSON", [])
     defects = review.document_defects(text, persons=persons, national_ids=output.get("NATIONAL_ID", []),
                                       document_date=document_date(meta))
@@ -107,6 +110,8 @@ def relabel_document(doc: dict, meta: dict) -> Tuple[Optional[dict], List[dict],
     if defects:
         return None, [], [], defects
     new, changes, problems = review.apply_conventions(text, output)
+    changes = [{"type": "TEXT", "old": e["old"], "new": e["new"], "rule": "document_date_phrase_removed"}
+               for e in text_edits] + changes
     # an ORGANIZATION-less NUMBER with `MVA` after it is a TAX_ID
     for number in list(new.get("ORG_NUMBER", [])):
         spots = review.occurrences(text, number)
@@ -118,12 +123,15 @@ def relabel_document(doc: dict, meta: dict) -> Tuple[Optional[dict], List[dict],
                 review._add(new, "TAX_ID", form)
                 changes.append({"type": "ORG_NUMBER", "old": number, "new": form,
                                 "rule": "org_number_with_mva_is_tax_id", "new_type": "TAX_ID"})
-    findings = review.sweep_text(text, new)
+    negatives = [n.get(k) for n in meta.get("planted_negatives", []) for k in ("surface", "text") if n.get(k)]
+    protected = gates._covered_intervals(text, negatives)
+    findings = review.sweep_text(text, new, protected)
     for f in findings:
         review._add(new, f["label_type"], f["match"])
         changes.append({"type": f["label_type"], "old": None, "new": f["match"], "rule": f["pattern"]})
     new = review.prune_redundant_nested(text, {k: v for k, v in new.items() if v}, changes)
     out = dict(doc)
+    out["text_input"] = text
     out["output"] = new
     return out, changes, problems, []
 
