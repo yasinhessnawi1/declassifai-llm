@@ -473,7 +473,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--gold", nargs="*", default=["data/gold_v2/batch_*_gold.jsonl", "data/gold2_v2/batch_*_gold.jsonl"])
     parser.add_argument("--slice", nargs="*", default=["data/slice_v2/batch_*_annotator1.jsonl", "data/slice2_v2/batch_*_annotator1.jsonl"])
-    parser.add_argument("--benchmark", nargs="*", default=["data/synthetic/full_bench/benchmark_batch_*.jsonl"],
+    parser.add_argument("--benchmark", nargs="*", default=["data/synthetic/archive/bench_20261027_v1/benchmark_batch_*.jsonl",
+                                 "data/synthetic/archive/bench_20261027_v1_relabelled/benchmark_batch_*.jsonl"],
                         help="benchmark documents to hold out (digest and near-duplicate); "
                              "files without text (run metadata) are skipped")
     parser.add_argument("--synthetic", nargs="*", default=[],
@@ -521,6 +522,9 @@ def main() -> None:
     bench_texts = list(dict.fromkeys(bench_texts))  # the labelled files repeat the accepted ones
     gold_digests = {digest(r["text_input"]) for r in gold}
     slice_digests = {digest(r["text_input"]) for r in sliced}
+    if args.benchmark and not bench_texts:
+        raise SystemExit(f"FATAL: --benchmark {args.benchmark} matched no documents; refusing to build "
+                         "without the benchmark held out (pass --benchmark with no values to skip it)")
     bench_digests = {digest(t) for t in bench_texts}
     held_digests = gold_digests | bench_digests
 
