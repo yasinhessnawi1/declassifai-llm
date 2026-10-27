@@ -587,10 +587,16 @@ def main() -> None:
         types = RELIABLE_TYPES if args.corpus_types == "reliable" else CORPUS_ANNOTATED
         cleaned, _stats = clean(args.corpus, types)
         sources["corpus_old"] = source_record([args.corpus], len(cleaned))
+        superseded = 0
         for record in cleaned:
+            if digest(record["text_input"]) in slice_digests:
+                superseded += 1  # the corpus physically contains the slice; the slice's labels win
+                continue
             large.append({"text_input": record["text_input"], "output": record["output"],
                           "types": sorted(types), "source": "corpus", "label_source": "corpus"})
-        print(f"corpus (-> train)       : {len(large):,} documents ({len(types)} types)")
+        manifest["corpus_removed_before_split"] = {"superseded_by_slice": superseded}
+        print(f"corpus (-> train)       : {len(large):,} documents ({len(types)} types, "
+              f"{superseded:,} superseded by the slice)")
 
     # -- holdout: by digest, then by near-duplicate -----------------------------------
     holdout = {"digest": collections.Counter(), "near_duplicate": collections.Counter()}
