@@ -3193,6 +3193,16 @@ def evaluate_candidate(
     ]
     role_values = [pv.value for pv in record.planned if pv.anchor]
     g2_ok, g2_missing = _verbatim_with_roles(literal_values, role_values, negative_texts, clean_text)
+    # A planted near-miss sentence the model did not write costs the document one negative, not its labels
+    # (nothing about a negative is labelled), so it is not worth a rewrite; a document made of negatives
+    # alone keeps the rule, since without them it has no content.
+    if not record.near_miss_only:
+        absent = [m for m in g2_missing if m in negative_texts]
+        if absent:
+            g2_missing = [m for m in g2_missing if m not in absent]
+            negative_texts = [n for n in negative_texts if n not in absent]
+            g2_ok = not g2_missing
+            state.gate_log.append({**stage_tag, "stage": "negatives_not_written", "ok": True, "detail": absent})
     missing_marks = [pv.type for pv in record.planned if pv.strategy == "marked" and pv.type not in marked_spans]
     if not g2_ok or missing_marks:
         state.gate_log.append({**stage_tag, "stage": "G2_verbatim", "ok": False,
@@ -3540,6 +3550,15 @@ def evaluate_section(
                 if pv.value is not None and (pv.value_kind == "value" or pv.strategy == "seeded")]
     g2_ok, g2_missing = _verbatim_with_roles(
         literals, [pv.value for pv in planned if pv.anchor], negative_texts, clean)
+    if not record.near_miss_only:
+        absent = [m for m in g2_missing if m in negative_texts]
+        if absent:
+            g2_missing = [m for m in g2_missing if m not in absent]
+            negative_texts = [n for n in negative_texts if n not in absent]
+            g2_ok = not g2_missing
+            entry = {**tag, "stage": "negatives_not_written", "ok": True, "detail": absent}
+            state.gate_log.append(entry)
+            section.log.append(entry)
     missing_marks = [pv.type for pv in planned if pv.strategy == "marked" and pv.type not in marked_spans]
     if not g2_ok or missing_marks:
         entry = {**tag, "stage": "G2_verbatim", "ok": False,

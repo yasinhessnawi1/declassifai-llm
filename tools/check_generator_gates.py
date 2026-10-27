@@ -3819,6 +3819,11 @@ class _ReadingMock(MockBackend):
                 text = text.rstrip() + f" {people[0]} har hatt vansker med skoleprestasjonene og sosial interaksjon."
             elif self.kind == "truncated_header":
                 text = "Navn: A\nFødselsnummer: 18-395814\n" + text
+            elif self.kind == "negative_dropped":
+                for line in _manifest(prompt).splitlines():
+                    if line.startswith("NEGATIVE|"):
+                        sentence = line.split("|", 2)[2]
+                        text = text.replace(sentence[:1].upper() + sentence[1:] + ".", "")
             elif self.kind == "repeated_paragraph":
                 first = text.strip().split("\n\n")[-1]
                 text = text.rstrip() + "\n\n" + first
@@ -4073,10 +4078,10 @@ def reading_pass_checks(taxonomy_index, clause_bank: dict, partition: dict) -> b
     bench_bank = dataset_mod.select_clause_bank(clause_bank, partition, "benchmark")
     negative_bank = bench_bank.pop("negatives")
 
-    def run(kind: str, forced, genres=("police_report", "nav_decision")):
+    def run(kind: str, forced, genres=("police_report", "nav_decision"), n_negatives: int = 0):
         mock_ = _ReadingMock(kind, len(genres))
         plans = [gen.DocPlan(idx=900 + i, genre=g, variant="prose_letter", form="nb", length_band=(1600, 2800),
-                             forced_types=list(forced), profile="typical", type_target=9, art9_cap=1)
+                             forced_types=list(forced), profile="typical", type_target=9, art9_cap=1, n_negatives=n_negatives)
                  for i, g in enumerate(genres)]
         cfg = gen.GenerationConfig(
             strategy="seeded", invalid_checksum_rate=0.0, retries=3, near_dup_threshold=0.7, g7_policy="reject",
@@ -4103,6 +4108,11 @@ def reading_pass_checks(taxonomy_index, clause_bank: dict, partition: dict) -> b
         firsts = [first(st) for st in sts]
         report(f"pipeline_rejects_{kind}", all(f in stages for f in firsts) and all(st.result.get("accepted") for st in sts),
                f"first_failures={firsts} accepted={[st.result.get('accepted') for st in sts]}")
+    sts = run("negative_dropped", ["PERSON"], n_negatives=1)
+    report("pipeline_accepts_a_document_whose_planted_negative_was_not_written",
+           all(st.result.get("accepted") and st.attempt == 1 and st.record.planted_negatives
+               and any(e["stage"] == "negatives_not_written" for e in st.gate_log) for st in sts),
+           f"attempts={[st.attempt for st in sts]} negatives={[len(st.record.planted_negatives) for st in sts]}")
     sts = run("document_date_phrase", ["PERSON"])
     report("pipeline_cuts_the_document_date_phrase",
            all(st.result.get("accepted") and "dokumentets dato" not in st.result["text"] for st in sts),
