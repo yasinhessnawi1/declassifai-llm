@@ -198,6 +198,7 @@ import gendoc_gates as gates
 import gendoc_genres as genres_mod
 import gendoc_identifiers as ident
 import gendoc_prose as prose
+import gendoc_review as review
 import gendoc_sections as sections_mod
 import gendoc_store as store_mod
 from gendoc_backends import DRAFT_CLOSE, DRAFT_OPEN, MANIFEST_SENTINEL, build_backend
@@ -565,7 +566,7 @@ def _generate_value_kind(
             return ident.work_email_address(rng, first, last), None
         return ident.email_address(rng, first, last), None
     if etype == "URL":
-        return ident.url(rng), None
+        return ident.personal_url(rng, first, last), None
     if etype == "IP_ADDRESS":
         return ident.ip_address(rng), None
     if etype == "USERNAME":
@@ -2206,6 +2207,16 @@ _NO_META_RULE = (
     "personar enn dei nemnde» eller «det er ikkje opplyst om andre» på nynorsk.")
 
 
+# A clause restated in other words later in the document ("dømt for X" in the background, "Hun er dømt for
+# X" in the assessment) is a second statement of the fact that exact search cannot label (B6), so the
+# prompt forbids it and `review.restated_clauses` rejects a document that does it anyway.
+_NO_RESTATEMENT_RULE = (
+    "Hver opplysning i listen skal stå på ett sted i dokumentet, i de oppgitte ordene. Ikke gjenta den senere "
+    "med andre ord (ikke «hun er dømt for ...» i en vurdering når «dømt for ...» allerede står i bakgrunnen, "
+    "og ikke «han har et helseproblem» som oppsummering av en diagnose). Senere i teksten omtaler du bare "
+    "personen ved navn eller pronomen, uten å si forholdet en gang til.")
+
+
 # With one or two planned values the model has little to write about and fills the gap with a form:
 # a header of Fødselsnummer, Adresse and Saksnummer lines whose values it invents, and G7 and G14
 # reject every one of them (the full_bench run discarded 9 of 10 minimal and 15 of 43 light documents,
@@ -2345,6 +2356,8 @@ def _prompt_rules(record: Record, planned_types: Set[str], marked: bool, *,
             "Flere av opplysningene i listen gjelder samme slags forhold, men de er ulike forhold. Skriv "
             "hver av dem ordrett i sin egen setning eller sitt eget setningsledd, slå dem ikke sammen til "
             "én, og gjenta ingen av dem.")
+    if any(pv.value_kind == "clause" for pv in listed):
+        rules.append(_NO_RESTATEMENT_RULE)
     where = "denne delen" if section else "dette dokumentet"
     if "CASE_NUMBER" not in planned_types:
         rules.append(f"{where.capitalize()} har ikke noe saksnummer og ingen referanse. Skriv ingen linje "
@@ -2951,20 +2964,7 @@ def _prune_redundant_nested(text: str, output: Dict[str, List[str]]) -> Dict[str
     would otherwise tag one mention twice, which `validate_labels.py` rejects
     as REDUNDANT_NESTED.
     """
-    def occ(span: str) -> List[Tuple[int, int]]:
-        return gates._covered_intervals(text, [span])
-
-    pruned: Dict[str, List[str]] = {}
-    for etype, spans in output.items():
-        keep = []
-        for short in spans:
-            longer = [s for s in spans if s != short and short in s]
-            wide = [iv for s in longer for iv in occ(s)]
-            if wide and all(any(lo <= a and b <= hi for lo, hi in wide) for a, b in occ(short)):
-                continue
-            keep.append(short)
-        pruned[etype] = keep
-    return {k: v for k, v in pruned.items() if v}
+    return review.prune_redundant_nested(text, output)
 
 
 _AGE_ABSORBERS = ("FAMILY_RELATION", "AGE_INFO", "ANIMAL_INFO")
@@ -2982,7 +2982,9 @@ def _drop_absorbed_spans(text: str, output: Dict[str, List[str]],
       "to barn på 15 og 12 år") is not tagged again;
     * a LOCATION inside an organisation's or authority's own name ("Fredrikstad"
       in "Fredrikstad Sjømat AS") is not a LOCATION. A city inside an ADDRESS is,
-      and is left alone.
+      and is left alone;
+    * a date or year whose every occurrence lies inside an identifier (`2022` in the case number
+      `2022/44917`) is not a date.
 
     Args:
         text: The document.
@@ -3003,8 +3005,11 @@ def _drop_absorbed_spans(text: str, output: Dict[str, List[str]],
     wide_age = [iv for t in _AGE_ABSORBERS for iv in intervals(out.get(t, []))]
     out["AGE"] = [s for s in out.get("AGE", []) if not absorbed(s, wide_age)]
     names = list(out.get("ORGANIZATION", [])) + [a for a in agency_names if a in text]
-    wide_org = intervals(names)
+    wide_org = intervals(names) + [(m.start(), m.end()) for m in review._ORG_NAME_RE.finditer(text)]
     out["LOCATION"] = [s for s in out.get("LOCATION", []) if not absorbed(s, wide_org)]
+    wide_id = [iv for t in review._IDENTIFIER_TYPES for iv in intervals(out.get(t, []))]
+    for etype in ("DATE_TIME", "DATE_OF_BIRTH"):
+        out[etype] = [s for s in out.get(etype, []) if not absorbed(s, wide_id)]
     return {k: v for k, v in out.items() if v}
 
 
@@ -3154,6 +3159,15 @@ def evaluate_candidate(
     if not repetition_ok:
         return fail("G12_repetition", {"repeat_8gram_share": repetition,
                                        "threshold": config.repetition_threshold})
+    # G18: a record defect makes the whole document untrustworthy, whatever its labels say: a truncated
+    # or filler field value, a repeated paragraph, a birth date on or after the document's date, two
+    # fødselsnummer for one person, a kin clause whose object is its own subject.
+    defects = review.document_defects(
+        clean_text, persons=[p.person.full_name for p in record.parties],
+        national_ids=[pv.value for pv in record.planned if pv.type == "NATIONAL_ID" and pv.value],
+        document_date=record.today)
+    if defects:
+        return fail("G18_record_defect", defects)
 
     literal_values = [
         pv.value for pv in record.planned
@@ -3207,6 +3221,19 @@ def evaluate_candidate(
         role_words=_role_specs(record))
     if not roles_ok:
         return fail("G14_roles", role_hits)
+    # A FAX_NUMBER is only a fax number under a fax label (B20); a number the text introduces as a phone or
+    # case number is another type, and one string cannot carry two.
+    fax_hits = [{"value": pv.value, "verdict": verdict} for pv in record.planned
+                if pv.type == "FAX_NUMBER" and pv.value and (verdict := review.fax_retype(clean_text, pv.value))]
+    if fax_hits:
+        return fail("G14_fax_cue", fax_hits)
+    # G18: a later sentence that says a listed clause again in other words is a restatement (B6), which exact
+    # search cannot label, so the document is written again.
+    restated = review.restated_clauses(
+        clean_text, [(pv.type, pv.value) for pv in record.planned if pv.value_kind == "clause" and pv.value]
+        + [(etype, span) for etype, spans in marked_spans.items() for span in spans])
+    if restated:
+        return fail("G18_restatement", restated)
 
     names_to_check = [p.person.full_name for p in record.parties]
     g3_ok, g3_hits = gates.gate_name_collision(names_to_check, clean_text, public_figures, place_names, agency_names)
@@ -3272,12 +3299,15 @@ def evaluate_candidate(
     # Unplanned full names, honorific+surname forms and dates are labelled
     # rather than regenerated (safe because their span boundaries are unambiguous). A name the
     # model invented still has to clear the public-figure check.
-    dob_forms = _date_of_birth_forms(record.person) if record.person else set()
+    dob_forms = set().union(*[_date_of_birth_forms(p.person) for p in record.parties]) if record.parties else set()
+    birth_years = {p.person.birth_date.year for p in record.parties}
     labelled = []
     for f in g7_findings:
         if f["action"] != "label":
             continue
         etype = f["label_type"]
+        if f["pattern"] == "birth_year" and int(f["match"]) not in birth_years:
+            return fail("G7_unplanned_pii", [{**f, "action": "reject", "pattern": "contradictory_birth_date"}])
         if etype == "DATE_TIME" and f["match"] in dob_forms:
             etype = "DATE_OF_BIRTH"
         elif etype == "DATE_TIME" and _BIRTH_CUE_RE.search(clean_text[max(0, f["start"] - 30):f["start"]]):
@@ -3307,11 +3337,26 @@ def evaluate_candidate(
             if f["action"] == "label" and f["match"] not in output.get("EMPLOYMENT", []):
                 output.setdefault("EMPLOYMENT", []).append(f["match"])
                 labelled.append({"type": "EMPLOYMENT", "text": f["match"], "pattern": f["pattern"]})
+    # Kin and civil-status clauses that name a person of the document (`ektefellen Astrid Knudsen`,
+    # `gift med Trine Vaage`) are FAMILY_RELATION / MARITAL_STATUS with the person nested.
+    if not no_subject:
+        kin_findings = review.sweep_kin(
+            clean_text, gates._covered_intervals(clean_text, [v for vals in output.values() for v in vals]),
+            output.get("PERSON", []))
+        for f in kin_findings:
+            output.setdefault(f["label_type"], []).append(f["match"])
+            labelled.append({"type": f["label_type"], "text": f["match"], "pattern": f["pattern"]})
+    # The label conventions of docs/ANNOTATION_SPEC.md that need only the text and the labels.
+    output, convention_changes, convention_problems = review.apply_conventions(
+        clean_text, output, birth_forms=dob_forms)
+    if convention_problems:
+        return fail("G18_label_convention", convention_problems)
     output = _drop_absorbed_spans(clean_text, output, agency_names)
     output = _prune_redundant_nested(clean_text, output)
 
     state.gate_log.append({**stage_tag, "stage": "accepted", "ok": True,
-                           "g7_findings": g7_findings, "g7_policy": config.g7_policy})
+                           "g7_findings": g7_findings, "g7_policy": config.g7_policy,
+                           "convention_changes": convention_changes})
     tabular = gates.tabular_profile(clean_text, literal_values + negative_texts)
     state.result = {
         "accepted": True, "record": record, "text": clean_text, "output": output,
@@ -3436,6 +3481,9 @@ def evaluate_section(
     placeholders_ok, placeholder_hits = gates.gate_placeholders(clean)
     if not placeholders_ok:
         return fail("G0_placeholder", placeholder_hits)
+    field_defects = review.field_value_defects(clean)
+    if field_defects:
+        return fail("G18_record_defect", field_defects)
     section_max = min(config.hard_max_chars, 2 * section.chars[1] + 800)
     length_ok, length = gates.gate_length(clean, section_max)
     if not length_ok:

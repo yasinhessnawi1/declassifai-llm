@@ -213,6 +213,13 @@ _MOCK_REASON_RE = re.compile(
 MOCK_HEADER_FIELDS = 4
 
 
+def _mock_value_sentence(etype: str, value: str) -> str:
+    """The mock's sentence for a planned value; a fax number carries the word that makes it one."""
+    if etype == "FAX_NUMBER":
+        return f"Faks i saken er {value}."
+    return f"Opplysning ({etype}) i saken er {value}."
+
+
 def _mock_role_sentence(word: str, name: str, form: str, rng: random.Random) -> str:
     """Return a sentence with a planted role word directly beside its person's name.
 
@@ -571,7 +578,7 @@ class MockBackend(GenerationBackend):
             to_header = k == 0 and rng.random() < 0.55 and len(header_items) < MOCK_HEADER_FIELDS
             (header_items if to_header else prose_items).append((etype, value))
         header_label = lambda etype: genres_mod.field_label(etype, form)  # noqa: E731
-        sentences = [f"Opplysning ({etype}) i saken er {value}." for etype, value in prose_items]
+        sentences = [_mock_value_sentence(etype, value) for etype, value in prose_items]
         sentences += [f"Videre er det opplyst at vedkommende {text}." for _etype, text in seeded_clauses]
         sentences += [_mock_negative_sentence(text) for text in negatives]
         sentences += [f"⟦{etype}: vedkommende har forhold av denne typen som er nærmere beskrevet i saken⟧."
@@ -606,7 +613,7 @@ class MockBackend(GenerationBackend):
 
         body_sentences = []
         for etype, value in prose_items:
-            body_sentences.append(f"Opplysning ({etype}) i saken er {value}.")
+            body_sentences.append(_mock_value_sentence(etype, value))
         for etype, text in seeded_clauses:
             body_sentences.append(f"Videre er det opplyst at vedkommende {text}.")
         for text in negatives:

@@ -528,6 +528,22 @@ def url(rng: random.Random) -> str:
     return f"{prefix}{host}/{path}{tail}"
 
 
+_PERSONAL_URL_HOSTS = ["no", "com", "net"]
+_PERSONAL_URL_PAGES = ["", "/om-meg", "/cv", "/portfolio", "/kontakt", "/blogg"]
+
+
+def personal_url(rng: random.Random, first: str, last: str) -> str:
+    """A URL on a personal site that carries the person's name (`https://www.ola-nordmann.no/om-meg`).
+
+    A URL is personal data only when it belongs to a named person, so a planned URL is always a
+    personal page, never an agency's address. Names are given in ASCII.
+    """
+    f, l = first.lower().replace(" ", "-"), last.lower().replace(" ", "-")
+    prefix = rng.choice(["https://www.", "https://", "www."])
+    host = rng.choice([f"{f}{l}", f"{f}-{l}", f"{f[0]}{l}"] if len(f) > 1 else [f"{f}{l}"])
+    return f"{prefix}{host}.{rng.choice(_PERSONAL_URL_HOSTS)}{rng.choice(_PERSONAL_URL_PAGES)}"
+
+
 def ip_address(rng: random.Random) -> str:
     """Generate an IPv4 address, occasionally an IPv6 one.
 

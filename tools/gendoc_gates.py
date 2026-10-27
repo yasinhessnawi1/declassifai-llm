@@ -22,6 +22,10 @@ guarantee automatically:
   document where the string occurs anywhere that is not that person's role: embedded in a longer
   word, or beyond four tokens from the person's name. `sweep_unplanned_roles` is the G7 side: a role
   word attached to a person nothing planned a role for.
+* G18 -- record defects and restatements (`gendoc_review`): a truncated or filler field value, a repeated
+  paragraph, a birth date on or after the document's date, two fødselsnummer for one person, a kin clause
+  whose object is its own subject, and a planted clause said again in other words. The same module holds
+  the label conventions the sweeps here rely on (kin and civil-status clauses, ages, birth years, years).
 * G15 -- a planted negative sits alone in its sentence: not beside another negative, not
   coordinated with a seeded clause by "og"/"men"/"samt", not repeated.
 
@@ -640,24 +644,126 @@ def sweep_tier_a(text: str, covered: List[Tuple[int, int]], place_names: Set[str
 # A stated age ("som er 75 år", "(42 år)", "44 år gammel", "37-årig") is AGE,
 # and the model writes one whenever the prompt hints at the subject's age.
 # Durations ("gjelde i 3 år", "de siste 2 årene") share the digits-plus-år shape,
-# so the pattern requires an age cue on one side.
+# so the pattern requires an age cue on one side. The span runs through
+# `gammel/gamle/gammal/gamal` (the AGE boundary rule), so `den 18 år gamle Sandra`
+# is `18 år gamle`.
 _AGE_RE = re.compile(
-    r"(?:(?<=\ber )|(?<=\bvar )|(?<=\bvert )|(?<=\bblir )|(?<=\bblei )|(?<=\()|(?<=\balder )|(?<=\balderen )|(?<=\balder: )|(?<=\bAlder: ))"
-    r"\d{1,3} år(?: gammel| gammal)?(?!\w)"
-    r"|\b\d{1,3} år gam(?:mel|mal)\b"
+    r"(?:(?<=\ber )|(?<=\bvar )|(?<=\bvert )|(?<=\bblir )|(?<=\bblei )|(?<=\()|(?<=\balder )|(?<=\balderen )|(?<=\balder: )|(?<=\bAlder: )|(?<=\bfødd )|(?<=\bfødt ))"
+    r"\d{1,3} år(?: gammel| gammal| gamle| gamal)?(?!\w)"
+    r"|\b\d{1,3} år gam(?:mel|mal|le|al)\b"
     r"|\b\d{1,3}-åri(?:g|ng)(?:e|en)?\b"
+)
+# A name followed by the age as an appositive ("Dalia Khalil, 45 år, har ...", "Agnes Ottesen, kvinne,
+# 61 år") and a sex noun followed by the age ("kvinne på 52 år"). The age cue is the name beside it.
+_AGE_APPOSITIVE_RE = re.compile(
+    r"\b[A-ZÆØÅ][\wæøå\-]+,[ \t]+(?:(?:kvinne|mann),[ \t]+)?(\d{1,3} år)"
+    r"(?:(?=[ \t]?[,.;)])|(?=$)|(?=[ \t]+(?:og|som|har|er|var|ble|vart|blei|bor|bur)\b))"
+)
+_AGE_SEX_NOUN_RE = re.compile(
+    r"(?:(?<=\bkvinne på )|(?<=\bmann på ))(\d{1,3} år(?: gammel| gammal| gamle| gamal)?)(?!\w)"
+)
+# `kvinne på 52 år`, `Navn, kvinne, 61 år`: the sex noun is GENDER (an appositive), as `mann` already is
+# where the generator plants it.
+_GENDER_APPOSITIVE_RE = re.compile(
+    r"\b[A-ZÆØÅ][\wæøå\-]+,[ \t]+(kvinne|mann)(?=[ \t]?[,.;)])"
+    r"|\b(kvinne|mann)(?= på \d{1,3} år)"
 )
 
 
 def sweep_ages(text: str, covered: List[Tuple[int, int]]) -> List[dict]:
-    """Find stated ages not covered by a planned span; these are labelled AGE, not rejected."""
+    """Find stated ages (and the sex noun beside them) not covered by a planned span; these are labelled, not rejected."""
     findings, seen = [], []
+
+    def emit(start: int, end: int, pattern: str, label_type: str) -> None:
+        if _is_covered(start, end, covered) or _overlaps(start, end, seen):
+            return
+        seen.append((start, end))
+        findings.append({"pattern": pattern, "match": text[start:end], "start": start, "end": end,
+                         "action": "label", "label_type": label_type})
+
     for m in _AGE_RE.finditer(text):
-        if _is_covered(m.start(), m.end(), covered) or _overlaps(m.start(), m.end(), seen):
+        emit(m.start(), m.end(), "age_like", "AGE")
+    for m in _AGE_APPOSITIVE_RE.finditer(text):
+        emit(m.start(1), m.end(1), "age_appositive", "AGE")
+    for m in _AGE_SEX_NOUN_RE.finditer(text):
+        emit(m.start(1), m.end(1), "age_after_sex_noun", "AGE")
+    for m in _GENDER_APPOSITIVE_RE.finditer(text):
+        group = 1 if m.group(1) else 2
+        emit(m.start(group), m.end(group), "gender_appositive", "GENDER")
+    return findings
+
+
+# A birth year printed after a birth cue is DATE_OF_BIRTH ("født 1985", "fødd i 2005", "f. 1964").
+_BIRTH_YEAR_RE = re.compile(
+    r"(?:(?<=\b[Ff]ødt )|(?<=\b[Ff]ødd )|(?<=\b[Ff]ødt i )|(?<=\b[Ff]ødd i )|(?<=\bf\. ))((?:19|20)\d{2})(?![\w/\-]|[.,]\d)"
+)
+
+
+def sweep_birth_years(text: str, covered: List[Tuple[int, int]]) -> List[dict]:
+    """Find a birth year after `født/fødd/f.` not covered by a planned span; labelled DATE_OF_BIRTH."""
+    findings = []
+    for m in _BIRTH_YEAR_RE.finditer(text):
+        if _is_covered(m.start(1), m.end(1), covered):
             continue
-        seen.append((m.start(), m.end()))
-        findings.append({"pattern": "age_like", "match": m.group(0), "start": m.start(),
-                         "end": m.end(), "action": "label", "label_type": "AGE"})
+        findings.append({"pattern": "birth_year", "match": m.group(1), "start": m.start(1), "end": m.end(1),
+                         "action": "label", "label_type": "DATE_OF_BIRTH"})
+    return findings
+
+
+# A bare year is DATE_TIME when a temporal word governs it (B13); a year list is one span per year and
+# a range one span (B35). `i 2000 timer` and `for 2000 kroner` are amounts, so a unit after the number
+# rules the year out, and digits glued to `/`, `-` or another digit are an identifier.
+_YEAR_CUE_WORDS = {
+    "i", "sidan", "siden", "frå", "fra", "før", "etter", "innen", "inntil", "mellom", "til", "for",
+    "høsten", "hausten", "våren", "sommeren", "sommaren", "vinteren", "året", "inntektsåret", "inntektsåra",
+    "skatteåret", "skatteåra", "regnskapsåret", "rekneskapsåret", "ila",
+}
+_YEAR_UNITS_AFTER = {
+    "kr", "kroner", "nok", "timer", "timar", "personer", "dyr", "høner", "sauer", "kyr", "hester", "kilo", "kg",
+    "meter", "liter", "stykker", "prosent", "mennesker", "ord", "tegn", "eksemplarer", "euro", "dollar",
+    "m2", "m²", "dager", "dagar", "uker", "veker", "måneder", "månader",
+}
+_YEAR_TOKEN_RE = re.compile(r"(?<![\w./,\-])((?:19|20)\d{2})(?![\w/\-]|[.,]\d)")
+_YEAR_RANGE_RE = re.compile(r"(?<![\w./,\-])((?:19|20)\d{2})[\u2013\-]((?:19|20)\d{2})(?![\w/\-]|[.,]\d)")
+_YEAR_PREV_WORD_RE = re.compile(r"([\wæøåÆØÅ]+)[ \t]*$")
+_YEAR_NEXT_WORD_RE = re.compile(r"[ \t]*([\wæøåÆØÅ²]+)")
+_YEAR_LIST_JOINER_RE = re.compile(r"(?:,[ \t]*|[ \t]+og[ \t]+|,[ \t]*og[ \t]+)")
+_MONTH_YEAR_RE = re.compile(rf"(?<![\w])(?:{_MONTHS})[ \t]+(?:19|20)\d{{2}}(?![\w/\-]|[.,]\d)", re.IGNORECASE)
+
+
+def sweep_years(text: str, covered: List[Tuple[int, int]]) -> List[dict]:
+    """Find bare years, year ranges and `month year` dates not covered by a planned span; labelled DATE_TIME."""
+    findings, seen = [], []
+
+    def emit(start: int, end: int, pattern: str) -> None:
+        if _is_covered(start, end, covered) or _overlaps(start, end, seen):
+            return
+        seen.append((start, end))
+        findings.append({"pattern": pattern, "match": text[start:end], "start": start, "end": end,
+                         "action": "label", "label_type": "DATE_TIME"})
+
+    def unit_follows(end: int) -> bool:
+        nxt = _YEAR_NEXT_WORD_RE.match(text, end)
+        return bool(nxt) and nxt.group(1).lower() in _YEAR_UNITS_AFTER
+
+    def governed(start: int) -> bool:
+        prev = _YEAR_PREV_WORD_RE.search(text[max(0, start - 30):start])
+        return bool(prev) and prev.group(1).lower() in _YEAR_CUE_WORDS
+
+    for m in _MONTH_YEAR_RE.finditer(text):
+        emit(m.start(), m.end(), "month_year")
+    for m in _YEAR_RANGE_RE.finditer(text):
+        if int(m.group(2)) >= int(m.group(1)) and governed(m.start()) and not unit_follows(m.end()):
+            emit(m.start(), m.end(), "year_range")
+    last_end = -1
+    for m in _YEAR_TOKEN_RE.finditer(text):
+        start, end = m.start(1), m.end(1)
+        if unit_follows(end):
+            continue
+        listed = last_end >= 0 and bool(_YEAR_LIST_JOINER_RE.fullmatch(text[last_end:start]))
+        if governed(start) or listed:
+            last_end = end
+            emit(start, end, "bare_year")
     return findings
 
 
@@ -884,6 +990,18 @@ def sweep_names(
     return findings
 
 
+def _without_overlaps(new: List[dict], existing: List[dict]) -> List[dict]:
+    """The findings of `new` that share no characters with an earlier finding (the first sweep to claim them wins)."""
+    taken = [(f["start"], f["end"]) for f in existing]
+    kept = []
+    for f in sorted(new, key=lambda f: (f["start"], -(f["end"] - f["start"]))):
+        if _overlaps(f["start"], f["end"], taken):
+            continue
+        taken.append((f["start"], f["end"]))
+        kept.append(f)
+    return kept
+
+
 def gate_unplanned_pii(
     text: str, covered_spans: Iterable[str], place_names: Set[str],
     agency_names: Set[str],
@@ -908,7 +1026,8 @@ def gate_unplanned_pii(
     # hit and a Tier A hit on the same characters would double-count; dates win.
     findings = [f for f in findings if not _overlaps(f["start"], f["end"], [(d["start"], d["end"]) for d in date_findings])]
     findings += date_findings
-    findings += sweep_ages(text, intervals)
+    findings += _without_overlaps(sweep_ages(text, intervals) + sweep_birth_years(text, intervals)
+                                  + sweep_years(text, intervals), findings)
     findings += sweep_names(text, intervals, place_names, agency_names)
     return not any(f["action"] == "reject" for f in findings), findings
 

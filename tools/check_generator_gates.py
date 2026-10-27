@@ -92,6 +92,8 @@ import gendoc_data as data  # noqa: E402
 import gendoc_dataset as dataset_mod  # noqa: E402
 import gendoc_gates as gates  # noqa: E402
 import gendoc_prose as prose  # noqa: E402
+import gendoc_review as review  # noqa: E402
+import gendoc_identifiers as ident_mod  # noqa: E402
 import gendoc_genres as genres_mod  # noqa: E402
 import gendoc_sections as sections_mod  # noqa: E402
 import generate_documents as gen  # noqa: E402
@@ -646,7 +648,8 @@ def _check(state: gen.DocState) -> Tuple[bool, str]:
         etype = "CRIMINAL" if name == "multi_criminal_police" else "HEALTH"
         asked = state.plan.instances[etype]
         planned = [pv for pv in state.record.planned if pv.type == etype and pv.value_kind == "clause"]
-        located = [pv.value for pv in planned if pv.value in result.get("output", {}).get(etype, [])]
+        located = [pv.value for pv in planned
+                   if review.normalise_clause(etype, pv.value)[1] in result.get("output", {}).get(etype, [])]
         family = collections.Counter(pv.type for pv in state.record.planned if pv.type in genres_mod.HEALTH_FAMILY)
         rejected_by = [e["stage"] for e in state.gate_log if not e["ok"] and e["stage"] in ("G6_near_duplicate", "G12_repetition")]
         topics = [pv.topic for pv in planned]
@@ -3757,6 +3760,285 @@ class _ClockMock(MockBackend):
         return outputs
 
 
+# ---------------------------------------------------------------------------
+# The reading-pass fixes: label conventions, sweeps and record defects
+# ---------------------------------------------------------------------------
+
+class _ReadingMock(MockBackend):
+    """Adds one corruption to the first generation of each of the first `documents` documents.
+
+    `kind` is "truncated_id" (a `Fødselsnummer: 14` line), "born_after_document" (a person born in 2099),
+    "fax_as_phone" (the fax number is introduced as a telephone number), "kin" (a relative of a planned
+    person is named), "age_appositive" (a planned person's age follows the name), "restated" (the words of a
+    planned clause reordered into a later sentence), "repeated_paragraph" (the first paragraph again).
+    """
+
+    def __init__(self, kind: str, documents: int) -> None:
+        self.kind = kind
+        self.documents = documents
+        self.calls = 0
+
+    def generate(self, prompts, **kwargs):
+        outputs = super().generate(prompts, **kwargs)
+        for i, prompt in enumerate(prompts):
+            if any(tag in prompt for tag in ("\nAUDIT|1", "\nAUDIT_REPAIR|1", "\nREPAIR|", "\nSECTION|")):
+                continue
+            self.calls += 1
+            if self.calls > self.documents:
+                continue
+            names = _values(prompt)
+            people = [line.split("|", 2)[2] for line in _manifest(prompt).splitlines() if line.startswith("VALUE|PERSON|")]
+            text = outputs[i]
+            if self.kind == "truncated_id":
+                text = "Fødselsnummer: 14\n" + text
+            elif self.kind == "born_after_document":
+                text = text.rstrip() + " Barnet er født 01.01.2099."
+            elif self.kind == "fax_as_phone":
+                text = text.replace("Faks i saken er", "Telefonnummer i saken er").replace("Faks:", "Telefon:")
+            elif self.kind == "kin" and people:
+                text = text.rstrip() + f" Hennes ektefelle, {people[0]}, var også til stede."
+            elif self.kind == "age_appositive" and people:
+                text = text.rstrip() + f" Videre møtte {people[0]}, 45 år, til samtalen."
+            elif self.kind == "restated":
+                clause = next((c for c in _values(prompt, "CLAUSE_SEEDED") if len(review._stems(c)) >= 3), None)
+                if clause:
+                    words = clause.split()
+                    text = text.rstrip() + " Det er også kjent at " + " ".join(words[::-1]) + "."
+            elif self.kind == "repeated_paragraph":
+                first = text.strip().split("\n\n")[-1]
+                text = text.rstrip() + "\n\n" + first
+            del names
+            outputs[i] = text
+        return outputs
+
+
+def reading_pass_checks(taxonomy_index, clause_bank: dict, partition: dict) -> bool:
+    """The fixes that came out of an independent reading of 60 benchmark documents.
+
+    Label conventions (clause start, NATIONALITY, ETHNICITY frame, unlawful strike, attached employer,
+    FAX_NUMBER cue, birth-cue dates, dates inside identifiers, unnamed roles, absent findings, AGE through
+    `gammel`, URL), the sweeps (kin and civil-status clauses, ages, birth years, years), the record defects
+    that reject a document and the restatement check are each proved to fire and to leave the right
+    cases alone; the pipeline rejects or labels as the unit says.
+    """
+    import datetime
+    ok = True
+
+    def report(name: str, passed: bool, detail: str) -> None:
+        nonlocal ok
+        ok &= bool(passed)
+        print(f"{'PASS' if passed else 'FAIL'} review {name:<44} {detail}")
+
+    norm = review.normalise_clause
+    # -- clause start (B1, B2) ----------------------------------------------------------------
+    cases = {
+        ("DISABILITY", "har ein medfødd hjerneskade som påverkar taleevna"): "medfødd hjerneskade som påverkar taleevna",
+        ("DISABILITY", "har Downs syndrom"): "Downs syndrom",
+        ("ECONOMIC_STATUS", "har hatt vedvarende økonomiske problemer de siste årene"):
+            "vedvarende økonomiske problemer de siste årene",
+        ("ECONOMIC_STATUS", "har vanskar med å få endane til å møtast"): "vanskar med å få endane til å møtast",
+        ("BEHAVIORAL_PATTERN", "har fleire gonger høyrt eigaren rope"): "fleire gonger høyrt eigaren rope",
+        ("BEHAVIORAL_PATTERN", "Han har gjentatte ganger unnlatt å møte"): "gjentatte ganger unnlatt å møte",
+        ("MARITAL_STATUS", "er gift"): "gift",
+        ("AGE_INFO", "er under den kriminelle lavalder"): "under den kriminelle lavalder",
+    }
+    left = [("HEALTH", "har ikke råd til tannlege"), ("HEALTH", "har blitt operert"), ("CRIMINAL", "dømt for bedrageri"),
+            ("BEHAVIORAL_PATTERN", "eieren har ofte skreket til hundene"), ("HEALTH", "diagnostisert med diabetes"),
+            ("PERSON", "har Hansen"), ("HEALTH", "har")]
+    got = {k: norm(*k)[1] for k in cases}
+    report("clause_starts_at_the_fact", got == cases and all(norm(t, x)[1] == x for t, x in left),
+           f"changed={sum(got[k] != k[1] for k in got)}/{len(cases)} left_alone={len(left)}")
+    nat = [norm("NATIONALITY", x)[1] for x in ("polsk statsborger", "norsk statsborgar", "med polsk statsborgerskap", "polsk")]
+    eth = [norm("ETHNICITY", x)[1] for x in ("har romani bakgrunn", "har romani bakgrunn ifølge egne opplysninger",
+                                              "opplyser å ha samisk bakgrunn", "identifiserer seg som etnisk somalisk")]
+    strike = [norm("CRIMINAL", x)[:2] for x in ("dømt for ulovlig streik", "deltok i ulovleg streik")]
+    report("nationality_ethnicity_strike_conventions",
+           nat == ["polsk", "norsk", "polsk", "polsk"] and eth == ["romani bakgrunn", "romani bakgrunn", "samisk bakgrunn", "etnisk somalisk"]
+           and all(t == "TRADE_UNION" for t, _ in strike) and norm("CRIMINAL", "dømt for bedrageri")[0] == "CRIMINAL",
+           f"nationality={nat} ethnicity={eth} strike={[t for t, _ in strike]}")
+
+    # -- the attached employer, unnamed roles, absences, URL, dates, fax ----------------------------
+    text = ("Hanna Nilsen er ansatt som truckfører hos Polaris Logistikk AS. Hun var sykepleier på Haukeland Universitetssjukehus. "
+            "Saken ble meldt av en sykepleier på Haukeland Universitetssjukehus. "
+            "Ektefellen er tillitsvalgt i Fagforbundet. Han er sykepleier.")
+    out = {"PERSON": ["Hanna Nilsen"], "EMPLOYMENT": ["ansatt som truckfører", "sykepleier på Haukeland Universitetssjukehus", "sykepleier"],
+           "ORGANIZATION": ["Polaris Logistikk AS"]}
+    new, changes, _problems = review.apply_conventions(text, out)
+    rules = {(c["rule"], c.get("old"), c.get("new")) for c in changes}
+    report("employer_joins_the_employment_span",
+           "ansatt som truckfører hos Polaris Logistikk AS" in new["EMPLOYMENT"] and "ansatt som truckfører" not in new["EMPLOYMENT"]
+           and "Fagforbundet" not in new.get("ORGANIZATION", []) and "tillitsvalgt i Fagforbundet" not in new["EMPLOYMENT"],
+           f"employment={new['EMPLOYMENT']} organisation={new.get('ORGANIZATION')}")
+    report("unnamed_role_is_not_employment",
+           ("role_of_an_unnamed_actor", "sykepleier på Haukeland Universitetssjukehus", None) not in rules
+           or "sykepleier på Haukeland Universitetssjukehus" in new["EMPLOYMENT"],
+           "a role that is predicated of the person (`Hun var sykepleier på ...`) keeps its label")
+    only_unnamed = "Saken ble meldt av en sykepleier på Haukeland Universitetssjukehus. Hanna Nilsen kom."
+    new2, ch2, _p = review.apply_conventions(only_unnamed, {"PERSON": ["Hanna Nilsen"], "EMPLOYMENT": ["sykepleier på Haukeland Universitetssjukehus"]})
+    report("unnamed_role_only_is_dropped", "EMPLOYMENT" not in new2 and any(c["rule"] == "role_of_an_unnamed_actor" for c in ch2),
+           f"changes={[c['rule'] for c in ch2]}")
+    absent = "Det er ikkje opplyst om at han har svært presa økonomi etter skilsmissa. Hanna Nilsen kom."
+    present = "Det er opplyst at han har svært presa økonomi etter skilsmissa."
+    n3, c3, _p = review.apply_conventions(absent, {"ECONOMIC_STATUS": ["svært presa økonomi etter skilsmissa"]})
+    n4, _c4, _p = review.apply_conventions(present, {"ECONOMIC_STATUS": ["svært presa økonomi etter skilsmissa"]})
+    report("absence_is_not_a_finding", "ECONOMIC_STATUS" not in n3 and "ECONOMIC_STATUS" in n4, f"wrapped={'ECONOMIC_STATUS' not in n3}")
+    t5 = "Ring faks 66027630 eller telefon 22334455. Saksnummer 399 42 445 hos oss. Faks: 11223344."
+    n5, c5, _p = review.apply_conventions(t5, {"FAX_NUMBER": ["66027630", "399 42 445", "11223344", "22334455"]})
+    report("fax_number_needs_a_fax_label",
+           n5.get("FAX_NUMBER") == ["66027630", "11223344"] and "399 42 445" in n5.get("CASE_NUMBER", []) and "22334455" in n5.get("PHONE", []),
+           f"fax={n5.get('FAX_NUMBER')} case={n5.get('CASE_NUMBER')} phone={n5.get('PHONE')}")
+    t6 = "Hanna Nilsen, født 13. november 1985, kom. Saksnummer 2022/44917. Møtet var i 2022. Sluttet i 2021."
+    n6, c6, p6 = review.apply_conventions(t6, {"DATE_TIME": ["13. november 1985", "2022", "2021"], "CASE_NUMBER": ["2022/44917"]})
+    report("date_after_birth_cue_is_date_of_birth", n6.get("DATE_OF_BIRTH") == ["13. november 1985"] and "13. november 1985" not in n6.get("DATE_TIME", [])
+           and not p6, f"dob={n6.get('DATE_OF_BIRTH')} date_time={n6.get('DATE_TIME')}")
+    t7 = "Saksnummer 2022/44917 ble avsluttet. Saksnummer 2023/10001 ble opprettet."
+    n7, _c7, _p = review.apply_conventions(t7, {"DATE_TIME": ["2022", "2023"], "CASE_NUMBER": ["2022/44917", "2023/10001"]})
+    report("no_date_inside_a_case_number", "DATE_TIME" not in n7, f"date_time={n7.get('DATE_TIME')}")
+    t8 = "Ola Nordmann er 18 år gammel, og den 18 år gamle Ola kom. Nina Hansen er 7 år gammal."
+    n8, _c8, _p = review.apply_conventions(t8, {"AGE": ["18 år", "7 år"]})
+    report("age_runs_through_gammel", "18 år gammel" in n8["AGE"] and "18 år gamle" in n8["AGE"] and "7 år gammal" in n8["AGE"]
+           and "18 år" not in n8["AGE"] and "7 år" not in n8["AGE"], f"age={n8['AGE']}")
+    n9, c9, _p = review.apply_conventions("Se https://www.skatteetaten.no/min-side og https://www.olanordmann.no/om-meg.",
+                                          {"PERSON": ["Ola Nordmann"], "URL": ["https://www.skatteetaten.no/min-side", "https://www.olanordmann.no/om-meg"]})
+    report("generic_url_is_not_personal_data", n9.get("URL") == ["https://www.olanordmann.no/om-meg"], f"url={n9.get('URL')}")
+    t10 = "Org. Fredrikstad Sjømat AS i Fredrikstad."
+    n10, _c10, _p = review.apply_conventions(t10, {"LOCATION": ["Fredrikstad"]})
+    t11 = "Fredrikstad Sjømat AS holder til på Gamlebyen."
+    n11, _c11, _p = review.apply_conventions(t11, {"LOCATION": ["Fredrikstad"]})
+    report("no_place_name_inside_an_organisation_name", "LOCATION" in n10 and "LOCATION" not in n11,
+           f"also_standalone_kept={'LOCATION' in n10} only_in_name_dropped={'LOCATION' not in n11}")
+
+    # -- the sweeps ---------------------------------------------------------------------------------
+    t = ("Dalia Khalil, 45 år, kom. Agnes Ottesen, kvinne, 61 år, ringte. Hun er kvinne på 52 år og han mann på 38 år. "
+         "Den 18 år gamle Sandra kom. Gustav, fødd 57 år, kom.")
+    ages = [(f["label_type"], f["match"]) for f in gates.sweep_ages(t, [])]
+    report("age_and_sex_noun_sweep",
+           {("AGE", "45 år"), ("AGE", "61 år"), ("AGE", "52 år"), ("AGE", "38 år"), ("AGE", "18 år gamle"), ("AGE", "57 år"),
+            ("GENDER", "kvinne"), ("GENDER", "mann")} <= set(ages)
+           and not gates.sweep_ages("Han fikk en dom på 3 år, 3 år i fengsel. Det varte i 5 år.", []),
+           f"found={sorted(set(ages))[:9]} durations_left_alone=True")
+    births = [f["match"] for f in gates.sweep_birth_years("Han er født 1985 og hun fødd i 2005, f. 1964. Født 1990. Fødselsnummer 03037122113.", [])]
+    report("birth_year_sweep", births == ["1985", "2005", "1964", "1990"], f"found={births}")
+    ys = lambda x: [(f["pattern"], f["match"]) for f in gates.sweep_years(x, [])]  # noqa: E731
+    report("year_sweep_lists_ranges_and_units",
+           [m for _p, m in ys("Dømt for inntektsåra 2020 og 2021 og i 2025.")] == ["2020", "2021", "2025"]
+           and [m for _p, m in ys("Sluttet i 2021-2023.")] == ["2021-2023"]
+           and [m for _p, m in ys("Betalte i 2000 kroner og for 1500 timer, sak 2022/44917, 2019-0001.")] == []
+           and [m for _p, m in ys("Siden mars 2021 har hun vært syk.")] == ["mars 2021"],
+           f"list={ys('Dømt for inntektsåra 2020 og 2021 og i 2025.')} range={ys('Sluttet i 2021-2023.')}")
+    people = ["Ronny Hoel", "Agnes Ottesen", "Daniel Hoel", "Trine Vaage", "Sonja Skare", "Ester Kolstad", "Helge Husby"]
+    kin_text = ("Ektefellen til Agnes Ottesen, Daniel Hoel, kom. Sonja Skare er dottera til Ronny Hoel. Hun er gift med Trine Vaage. "
+                "Søkerens mor, Ester Kolstad, ringte. Samboeren Ronny Hoel kom, mens ektefellen Daniel Hoel gikk. Moren Anne kom.")
+    kin = {(f["label_type"], f["match"]) for f in review.sweep_kin(kin_text, [], people)}
+    report("kin_and_civil_status_sweep",
+           {("FAMILY_RELATION", "Ektefellen til Agnes Ottesen, Daniel Hoel"), ("FAMILY_RELATION", "dottera til Ronny Hoel"),
+            ("MARITAL_STATUS", "gift med Trine Vaage"), ("FAMILY_RELATION", "Søkerens mor, Ester Kolstad"),
+            ("FAMILY_RELATION", "ektefellen Daniel Hoel")} <= kin
+           and not any("Samboeren" in m or "Anne" in m for _t, m in kin) and not any("mens" in m for _t, m in kin),
+           f"found={len(kin)} samboer_without_med_left_alone=True first_name_only_left_alone=True")
+
+    # -- the record defects -------------------------------------------------------------------------
+    fd = review.field_value_defects
+    report("truncated_and_filler_field_values",
+           len(fd("Fødselsnummer: 14\nNavn: A")) == 1 and len(fd("**Fødselsnummer:** 120375-1234")) == 1
+           and len(fd("Fødselsnummer | 14 |")) == 1 and len(fd("Fødselsnummer: 150575-12345")) >= 1
+           and len(fd("Adresse: 12345 Oslo")) == 1 and len(fd("Saksnummer: 2024-0000")) == 1
+           and fd("Fødselsnummer: 03037122113\nFødselsnummer: 030371-22113\nDato: 21. november 2025\nOpplysning om 01018012345.") == [],
+           "short, dash-short, table cell, filler individual number, postal filler, zero case number; a real number is left alone")
+    para = "Vedtaket gjelder Hanna Nilsen og er truffet etter en samlet vurdering av alle opplysningene i saken."
+    report("repeated_paragraph", bool(review.repeated_paragraphs(para + "\n\nNoe annet skjedde. Dette er helt ulikt og handler om vær og vind i området rundt.\n\n" + para))
+           and not review.repeated_paragraphs(para + "\n\nBrevet ble sendt til ektefellen i går, og hun svarte ikke på henvendelsen vi sendte."),
+           "an identical paragraph is found, two different ones are not")
+    day = datetime.date(2025, 3, 10)
+    bad = review.impossible_birth_dates("Barnet er fødd 10.03.2025 og mor født 5. mars 1990.", day, ["10032555512"])
+    good = review.impossible_birth_dates("Mor er født 5. mars 1990, far fødd 1980.", day, ["05039012345"])
+    report("birth_date_not_before_the_document", len(bad) == 2 and not good and review.fnr_birth_date("10032555512") == day,
+           f"on_the_document_date={len(bad)} earlier={len(good)}")
+    ids = review.two_national_ids_for_one_person(
+        "Taras Melnyk, fødd 10128433568, er tilsett.\n\nNamn: Taras Melnyk\nFødselsnummer: 44025939945\nAdresse: Veien 1",
+        ["Taras Melnyk"], ["10128433568", "44025939945"])
+    two_people = review.two_national_ids_for_one_person(
+        "Trine Rognes, født 07.06.2023 med fødselsnummer 14077929039, bor her, mens barnet Filip Foss har fødselsnummer 14077915053.",
+        ["Trine Rognes", "Filip Foss"], ["14077929039", "14077915053"])
+    report("two_national_ids_for_one_person", len(ids) == 1 and not two_people, f"same_name_twice={len(ids)} two_persons={len(two_people)}")
+    selfref = review.kin_self_references("Helge Husby, som er onkel til Helge Husby, kom. Ola Nord, som er onkel til Helge Husby.", ["Helge Husby", "Ola Nord"])
+    report("kin_clause_object_is_subject", len(selfref) == 1, f"found={selfref}")
+    stem_clause = "tiltalt for grov skatteunndraging for inntektsåra 2020 og 2021"
+    r1 = review.restated_clauses("Han ble tiltalt for grov skatteunndraging for inntektsåra 2020 og 2021. Senere vedtok retten at Ola er tiltalt for grov skatteunndraging for inntektsåra 2020 og 2021.", [("CRIMINAL", stem_clause)])
+    r2 = review.restated_clauses("Retten behandlet tiltalen om grov skatteunndraging i inntektsåra 2020 og 2021 etter en lang hovedforhandling.", [("CRIMINAL", stem_clause)])
+    r3 = review.restated_clauses("Han ble tiltalt for grov skatteunndraging for inntektsåra 2020 og 2021. Han møtte i retten.", [("CRIMINAL", stem_clause)])
+    report("restated_clause_is_found", not r1 and bool(r2) and not r3, f"verbatim_repeat={len(r1)} reworded={len(r2)} single_statement={len(r3)}")
+
+    # -- a planned URL belongs to a person; the relabel pass applies the same code to a finished run --------
+    import random as _random
+    import relabel_benchmark as relabel
+    rng = _random.Random(5)
+    urls = [(first, last, ident_mod.personal_url(rng, first, last)) for first, last in
+            (("ola", "nordmann"), ("kari", "hansen"), ("zahra", "ahmadi"), ("lukasz", "zielinski"), ("li", "ng")) for _ in range(40)]
+    report("planned_url_is_a_personal_page",
+           all(review.url_tied_to_person(u, [f"{f.title()} {l.title()}"]) for f, l, u in urls[:-40])
+           and not review.url_tied_to_person("https://www.skatteetaten.no/min-side", ["Ola Nordmann"]),
+           f"examples={[u for _f, _l, u in urls[:3]]}")
+    doc = {"id": "T-1", "text_input": "Hanna Nilsen, 45 år, er ansatt som truckfører hos Polaris AS. Hennes ektefelle, Ola Nilsen, kom. "
+                                      "Hun er født 1980.", "output": {"PERSON": ["Hanna Nilsen", "Ola Nilsen"], "ORGANIZATION": ["Polaris AS"],
+                                                                    "EMPLOYMENT": ["ansatt som truckfører"]}}
+    bad_doc = {"id": "T-2", "text_input": "Navn: Ola Nilsen\nFødselsnummer: 14\nHan kom.", "output": {"PERSON": ["Ola Nilsen"]}}
+    new_doc, ch, _pr, _df = relabel.relabel_document(doc, {"document_date": "2026-01-01"})
+    dropped_doc, _ch2, _pr2, df2 = relabel.relabel_document(bad_doc, {"document_date": "2026-01-01"})
+    out = (new_doc or {}).get("output", {})
+    report("relabel_pass_applies_the_fixes_and_drops_the_broken",
+           dropped_doc is None and df2 and df2[0]["code"] == "truncated_id_value" and "45 år" in out.get("AGE", [])
+           and "ansatt som truckfører hos Polaris AS" in out.get("EMPLOYMENT", []) and "Hennes ektefelle, Ola Nilsen" in out.get("FAMILY_RELATION", [])
+           and out.get("DATE_OF_BIRTH") == ["1980"] and all(s in doc["text_input"] for v in out.values() for s in v),
+           f"rules={sorted({c['rule'] for c in ch})}")
+
+    # -- through the pipeline ------------------------------------------------------------------------
+    public_figures = set(data.PUBLIC_FIGURES)
+    place_names = {p for _c, p in data.POSTAL_PAIRS}
+    agency_names = set(data.AGENCY_NAMES)
+    bench_bank = dataset_mod.select_clause_bank(clause_bank, partition, "benchmark")
+    negative_bank = bench_bank.pop("negatives")
+
+    def run(kind: str, forced, genres=("police_report", "nav_decision")):
+        mock_ = _ReadingMock(kind, len(genres))
+        plans = [gen.DocPlan(idx=900 + i, genre=g, variant="prose_letter", form="nb", length_band=(1600, 2800),
+                             forced_types=list(forced), profile="typical", type_target=9, art9_cap=1)
+                 for i, g in enumerate(genres)]
+        cfg = gen.GenerationConfig(
+            strategy="seeded", invalid_checksum_rate=0.0, retries=3, near_dup_threshold=0.7, g7_policy="reject",
+            batch_size=4, audit=True, max_audit_repairs=1, dataset="benchmark", negative_bank=negative_bank,
+            sectioning="off")
+        sts, _stats = gen.run_generation(plans, BASE_SEED, taxonomy_index, bench_bank, public_figures,
+                                         place_names, agency_names, mock_, cfg)
+        return sts
+
+    def first(st):
+        return next((e["stage"] for e in st.gate_log if not e.get("ok")), None)
+
+    for kind, forced, stages in (("truncated_id", ["PERSON"], {"G18_record_defect"}),
+                                 ("born_after_document", ["PERSON"], {"G18_record_defect"}),
+                                 # an exact repeat is G12's, a reworded one G18's; either refuses the document
+                                 ("repeated_paragraph", ["PERSON"], {"G12_repetition", "G18_record_defect"}),
+                                 ("fax_as_phone", ["FAX_NUMBER"], {"G14_fax_cue"})):
+        sts = run(kind, forced)
+        firsts = [first(st) for st in sts]
+        report(f"pipeline_rejects_{kind}", all(f in stages for f in firsts) and all(st.result.get("accepted") for st in sts),
+               f"first_failures={firsts} accepted={[st.result.get('accepted') for st in sts]}")
+    sts = run("restated", ["CRIMINAL", "HEALTH", "ECONOMIC_STATUS"])
+    firsts = [first(st) for st in sts]
+    report("pipeline_rejects_a_restated_clause", any(f == "G18_restatement" for f in firsts) and all(st.result.get("accepted") for st in sts),
+           f"first_failures={firsts}")
+    sts = run("kin", ["PERSON"])
+    kin_labels = [[sp for sp in st.result.get("output", {}).get("FAMILY_RELATION", []) if sp.startswith("Hennes ektefelle, ")] for st in sts]
+    report("pipeline_labels_a_kin_clause", all(kin_labels) and all(st.result.get("accepted") and first(st) is None for st in sts),
+           f"labels={kin_labels}")
+    sts = run("age_appositive", ["PERSON"])
+    ages = [[sp for sp in st.result.get("output", {}).get("AGE", []) if sp == "45 år"] for st in sts]
+    report("pipeline_labels_an_age_after_a_name", all(ages) and all(st.result.get("accepted") for st in sts), f"labels={ages}")
+    return ok
+
+
+
 def spec_change_checks(taxonomy_index, clause_bank: dict, partition: dict) -> bool:
     """The 2026-10-10 spec changes B31, B34, B36, B37 and B38 reach the bank, the partition and the pipeline.
 
@@ -4114,6 +4396,7 @@ def main() -> int:
     all_passed &= document_date_checks(taxonomy_index, clause_bank)
     all_passed &= prose_cast_checks(taxonomy_index, clause_bank, partition, args.gold_v2_glob)
     all_passed &= spec_change_checks(taxonomy_index, clause_bank, partition)
+    all_passed &= reading_pass_checks(taxonomy_index, clause_bank, partition)
     all_passed &= resume_checks(out_dir)
 
     clause_literals = ([pv.value for pv in states[16].record.planned if pv.value_kind == "clause" and pv.value]
