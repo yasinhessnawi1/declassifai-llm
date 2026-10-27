@@ -4,6 +4,8 @@ This is the single authoritative annotation specification for the PII/sensitive-
 
 **Version 2 (2026-10-08): the 59-type taxonomy.** The type inventory is now the one in `data/synthetic/taxonomy.json` (59 types, three tiers: 57, plus FIREARMS_LICENSE and VESSEL_REGISTRATION added by the owner the same day), owned by the synthetic-generation workstream; this document is the annotation rulebook for it and wins wherever the taxonomy's own one-line entries disagree with it (the disagreements are listed in Open questions). The 17-type version of this spec, which `data/gold/` and `data/slice/` were annotated under, is at commit `87cfb30`. Its rules carry over unchanged unless a section below says otherwise; the type names changed (`HEALTH_INFO` → `HEALTH`, `NO_ADDRESS` → `ADDRESS`, `NO_PHONE_NUMBER` → `PHONE`, `EMAIL_ADDRESS` → `EMAIL`, `CRIMINAL_RECORD` → `CRIMINAL`, `POLITICAL_CASE` → `POLITICAL`, `FINANCIAL_INFO` → `FINANCIAL`, `EMPLOYMENT_INFO` → `EMPLOYMENT`), six types were split (GOV_ID into the identifier types; HEALTH, DATE_TIME, EMPLOYMENT, FAMILY_RELATION and FINANCIAL each lost a narrower child type), and new types were added. `tools/migrate_to_v2.py` applies the renames and splits to the annotated sets and writes `data/gold_v2/` and `data/slice_v2/`.
 
+**Rulings of 2026-10-27.** The owner ruled nine points after a reading pass over generated documents, and they are written into the rules below. NATIONALITY is the nationality alone, never `statsborger` or `statsborgerskap` (NATIONALITY). BEHAVIORAL_PATTERN drops a leading `har` and a bare pronoun subject like every other type, and keeps only a named or noun actor (B1, B18). Where a rule and its own example disagreed the rule won and the example was corrected (ETHNICITY, IMMIGRATION_STATUS, AGE_INFO, ACADEMIC_RECORD, BEHAVIORAL_PATTERN). A bare kin noun is FAMILY_RELATION (B39). A vague psychological finding about a person is HEALTH (B40). A placeholder value under a case-number label is still CASE_NUMBER (B41). A URL is labelled only when tied to a named person (B42). An organisation number written with `MVA` is TAX_ID (B43). An illegal strike is TRADE_UNION, not CRIMINAL (B44). The rulings were applied to `data/gold_v2/` and `data/gold2_v2/` through the correction and addition layers and logged post-edits (`data/v2_corrections.jsonl`, `data/v2_additions/zz_rulings_2026-10-27.tsv`, `data/gold_v2/post_edits_2026-10-27.jsonl`, `data/gold2_v2/post_edits_2026-10-27.jsonl`); `data/slice_v2/` and `data/slice2_v2/` are not yet updated.
+
 All counts in this document were computed directly against `/home/coder/llm_finetune/data/combined_data.jsonl` and the evidence files under `scratchpad/evidence/`, except where a figure has been corrected below against the owner's own verification pass.
 
 ---
@@ -22,7 +24,7 @@ These four rules govern every type in the taxonomy and are not repeated inside e
 These are lower-level mechanics that recur across many types; they are stated once here instead of being repeated in every type section.
 
 - **Field-label authority.** Most source documents are structured as `Label: value` (`Telefon:`, `Fødselsnummer:`, `Poststed:`, `Org.nr.:`, `Mottatt:`, `E-post:`). When a value's type is ambiguous from shape alone (a bare digit string, a redaction placeholder, a 4-digit number that could be a year or a postal code), **the immediately preceding field label is authoritative** and overrides shape-based guessing. This single rule resolves the large majority of the presence and type-migration conflicts documented in the type sections below (e.g. an 11-digit string under "Telefon:" is PHONE even though it is shaped like a fødselsnummer; the identical shape under "Fødselsnummer:" is NATIONAL_ID).
-- **Redaction placeholders.** `[REDACTED]` / `[redacted]` are tagged with whatever type the adjacent field label indicates (NATIONAL_ID after "Fødselsnummer:", ORG_NUMBER after "Org.nr.:", CASE_NUMBER after "saksnummer:", PHONE after "Telefon:"/"Tlf:", EMAIL after "E-post:"). Never leave a redaction placeholder untagged when it follows a recognized label, and never tag it with more than one type.
+- **Redaction placeholders.** `[REDACTED]` / `[redacted]` are tagged with whatever type the adjacent field label indicates (NATIONAL_ID after "Fødselsnummer:", ORG_NUMBER after "Org.nr.:", CASE_NUMBER after "saksnummer:", PHONE after "Telefon:"/"Tlf:", EMAIL after "E-post:"). Never leave a redaction placeholder untagged when it follows a recognized label, and never tag it with more than one type. The same holds for an invented placeholder value under a case-number label (B41).
 - **Reporting frames vs. diagnostic/evidentiary frames.** Verbs of attribution or self-report ("identifiserer seg som", "hevder", "erklærte seg som", "ifølge naboen", "rykter om", "mistenker at" when it is merely introducing who is speculating) sit **outside** the tagged clause and are cut. Verbs of diagnosis, treatment, conviction, or accusation ("diagnostisert med", "lider av", "behandles med", "mistanke om" the medical/legal hedge itself, "dømt for", "anmeldt for") sit **inside** the tagged clause — they are part of the fact being recorded, not commentary about it. A third-party allegation or rumour about a special-category fact (e.g. sexual orientation) is still tagged: the sensitivity attaches to the fact being processed/written down, not to whether it is proven true.
 - **One clause, one fact.** If a sentence conjoins two distinct facts with "og"/"and" ("diagnostisert med diabetes type 2 og kronisk depresjon"; two separately named children), give each fact its own span rather than merging them because a conjunction sits between them.
 
@@ -44,12 +46,19 @@ grammatical subject and any linking verb, with no exceptions.
   There is no person-only carve-out: one rule, applied everywhere.
 - Drop a leading linking or auxiliary verb: `er`, `var`, `har`, `hadde`, `blir`, `ble`,
   and the hedges `virker`, `virket`, `fremstår`, together with the discontinuous
-  `ser … ut` / `så … ut til å`. These only connect a subject to its predicate.
+  `ser … ut` / `så … ut til å`. These only connect a subject to its predicate. A
+  perfect-tense `har blitt` / `har vært` goes as one unit, and a connective `også` right
+  after a dropped `har` or subject goes with it (`har også sett` → `sett`).
+- This holds for BEHAVIORAL_PATTERN as for every other type: a leading `har` and a bare
+  pronoun subject (`han`, `hun`, `jeg`, `de`) are cut there too. B18 keeps only a named or
+  noun actor.
 - **Keep** a leading verb or participle that carries the fact: `dømt for`, `anmeldt for`,
   `mistenkt for`, `siktet for`, `diagnostisert med`, `behandles med`, `lider av`,
   `medlem av`, `registrert som`, `innrømmet`, `erkjente`.
 - `medlem av Fremskrittspartiet`, never `er medlem av Fremskrittspartiet`.
 - `to barn`, never `Paret har to barn`.
+- `ved flere anledninger truet med å ta seg av hundene`, never `Han har ved flere
+  anledninger truet med å ta seg av hundene`.
 - `litt sunkne`, never `Øynene virker litt sunkne`.
 - `mager og har en matt fjærdrakt`, never `Den virker mager og har en matt fjærdrakt`.
 - For a discontinuous `ser … ut`, tag only the predicate complement:
@@ -261,16 +270,29 @@ span with no content, or leave only vacuous evaluative filler.
 - The test: after applying B1, would the span still state the disclosed fact on its own?
   If not, the subject was the fact — keep it and drop the evaluative predicate instead.
 
-**B18 — BEHAVIORAL_PATTERN keeps its subject.** This type is the one documented exception
-to B1. Its definition requires the clause to show **who** performs the pattern, so the
-span starts at the earliest word that establishes the actor, and the witnessing lead-in is
-kept when it is the only thing that does so.
-- `Har sett eieren bli sint på hunden ved flere anledninger` — kept whole.
-- `har flere ganger hørt eieren rope og skrike til hundene` — kept whole.
-- Where a cleanly named subject and verb already carry the actor, drop the outer reporting
-  wrapper as usual: `jeg har sett Frank Olsen oppføre seg uberegnelig` →
-  `Frank Olsen oppføre seg uberegnelig`.
-- No other type takes this exception.
+**B18 — BEHAVIORAL_PATTERN keeps a named or noun actor, never `har` or a pronoun.** This
+type is the one documented exception to B1, and a narrow one. Its definition requires the
+clause to show **who** performs the pattern, so a named person or a noun actor (`Frank
+Olsen`, `Holmsen`, `eieren`, `Eier`, `bonden`) is kept and the span starts there. Everything
+else B1 cuts is cut here too: a leading `har` and a bare pronoun subject (`han`, `hun`,
+`jeg`, `de`) go, together with any witnessing wrapper that only introduces the actor.
+- `Har sett eieren bli sint på hunden ved flere anledninger` → `eieren bli sint på hunden ved
+  flere anledninger`.
+- `har flere ganger hørt eieren rope og skrike til hundene` → `eieren rope og skrike til
+  hundene`.
+- `jeg har sett Frank Olsen oppføre seg uberegnelig` → `Frank Olsen oppføre seg uberegnelig`.
+- A witnessing lead-in (`sett`, `hørt`, `observert`) is kept only when it is the sole actor
+  marker, that is, when the actor is a pronoun or is absent: `Har sett ham bære inn flere
+  akvarier` → `sett ham bære inn flere akvarier`. With a named or noun actor present, the
+  lead-in goes.
+- A negated lead-in states the fact itself and stays (B15): `Jeg har ikke sett eieren stelle
+  med dyra på flere uker` → `ikke sett eieren stelle med dyra på flere uker`.
+- A pronoun subject goes with its `har`: `Han har ved flere anledninger truet med å "ta seg
+  av" hundene` → `ved flere anledninger truet med å "ta seg av" hundene`.
+- Only a *leading* `har` is cut. A span that opens with a named or noun actor keeps the
+  verbs after it: `Eieren har blitt observert kranglende med leverandører`, `Hansen har
+  tidligere mottatt advarsler fra Mattilsynet`.
+- No other type takes an exception to B1.
 
 **B19 — The organisation in an employer field is ORGANIZATION.** The value of a
 `Navn på dyreeier eller virksomhet:` field, and the organisation named in an
@@ -331,7 +353,8 @@ boilerplate ones; the remaining 88 regulatory CRIMINAL spans in gold/slice were 
 labelling or storage rules, an expired licence — are untagged. They become CRIMINAL only when
 the text frames them criminally: a police report, charge, conviction, criminal fine,
 `politianmeldt`, or an act the text itself calls illegal, fraudulent or forged (`ulovlig
-import`, `forfalsket`, `bedrageri`, `uregistrert våpen` stated as illegal).
+import`, `forfalsket`, `bedrageri`, `uregistrert våpen` stated as illegal). An illegal strike
+is the exception: it is union activity, TRADE_UNION (B44).
 
 **B35 — Small conventions** (decided 2026-10-10 from annotator questions):
 - `Eier`/`Eieren` attached to a named person is EMPLOYMENT (B12); the name stays PERSON.
@@ -366,6 +389,61 @@ own CRIMINAL span, as B3 requires for outcome clauses, without the brackets (`he
 **B38 — A date with `kl.` and a time is one DATE_TIME span.** `27.10.2024 kl. 14:35` is one
 span, as printed, running to the end of the time expression: a range (`kl. 14:35-15:10`),
 seconds (`kl. 14:35:20`) and an hour-only time (`kl. 14`) are all inside. Gold does this 99 times with no contrary case.
+
+**B39 — A bare kin noun is FAMILY_RELATION, named or not** (decided 2026-10-27 by the owner).
+A kinship noun that refers to a person is a FAMILY_RELATION span on its own, with no name and
+no clause around it: `datteren`, `barnet sitt`, `Ektefellens`, `to barn`, `sin mor`, `avdød
+onkel`. This follows the `to barn` practice already in gold. B2 and B10 apply as usual: drop a
+leading determiner (`en avdød onkel` → `avdød onkel`), keep numerals and quantifiers, and keep
+a possessive that belongs to the kin phrase (`sin mor`, `deres to barn`, `barnebarna mine`,
+`ektemannens`). Where a name follows, the longer span of FAMILY_RELATION's boundary rule still
+applies (`ektefellen Astrid Knudsen`).
+- Only a genuine kin reference to a person counts. Not tagged: a generic or category use
+  (`terapiridning for barn med spesielle behov`, `klager fra foreldre`, `barna i barnehagen`);
+  a word that only contains a kin word (`barnehage`, `faren for matforgiftning`); an animal's
+  kin (`lammene gjemmer seg bak moren`); a negated or hypothetical mention (`ingen indikatorer
+  på en partner`, `gift eller samboer` in a sentence denying either). A household's children
+  with no stated tie to the data subject (`barna i huset`) are untagged.
+- A collective is not a kin noun: a bare `familien` is untagged; `Familien Eriksen` stays
+  FAMILY_RELATION as its section says.
+- Where the kin noun already sits inside a span of a type that is exclusive with
+  FAMILY_RELATION (MARITAL_STATUS, CRIMINAL, SEXUAL_ORIENTATION, HEALTH), that type keeps the
+  characters. Inside any other span the kin noun is tagged on its own, nested
+  (`ektemannens` inside ECONOMIC_STATUS `ektemannens økonomiske problemer`).
+
+**B40 — A vague psychological finding about a person is HEALTH** (decided 2026-10-27). A
+clause that states a person's own psychological, emotional or cognitive difficulty without
+naming a diagnosis is HEALTH all the same: `utfordringer knyttet til sosial interaksjon og
+emosjonell regulering`, `overarbeidet og stresset` said of an owner (B1 cuts the subject and
+the hedge: `Eieren virker overarbeidet og stresset` → `overarbeidet og stresset`). Not
+tagged: `personlige utfordringer` or `vanskeligheter` with nothing psychological in them; a
+social circumstance (`isolert`, `ustabil oppvekst`); a demeanour observed at an inspection
+(`fremsto utagerende`, BEHAVIORAL_PATTERN). An animal's stress was HEALTH already and does not
+change.
+
+**B41 — A placeholder value under a case-number label is still CASE_NUMBER** (decided
+2026-10-27). `Saksnummer: 2024-0000`, `sak nr. 2021-00000`, `Saksnummer: [REDACTED]`: the
+label decides the type (field-label authority) and a value that stands in for a number is
+tagged as the number would be. An absence marker is not a placeholder value: `Deres ref: -`,
+`(None provided)`, `(blank)`, `N/A` name no number and stay untagged.
+
+**B42 — A URL is personal data only when it is tied to a named person** (decided 2026-10-27).
+A personal page or profile is tagged URL (SOCIAL_MEDIA for a platform profile or handle). An
+agency's website, a company site or a public page (`www.mattilsynet.no`, a shop's address) is
+not tagged, the same test as SOCIAL_MEDIA. The test is whether the string, read alone, points
+to a particular individual. This narrows the wording in `data/synthetic/taxonomy.json` (an
+address tied to an organisation or a piece of evidence), which this document overrides.
+
+**B43 — An organisation number written with `MVA` is TAX_ID** (decided 2026-10-27).
+`963931972 MVA` is the VAT registration, a tax identifier, and is tagged as printed, `MVA`
+included, even under an `Organisasjonsnummer` label. The same nine digits without `MVA` after
+`Org.nr.:` stay ORG_NUMBER.
+
+**B44 — An illegal strike is TRADE_UNION, not CRIMINAL** (decided 2026-10-27).
+`deltok i ulovleg streik` and `mistenkjast for å ha organisert ein ulovleg streik gjennom
+fagforeininga` are union activity. In Norway an unlawful strike is a breach of labour law
+decided by Arbeidsretten, not a criminal offence, so B34's "an act the text itself calls
+illegal" does not reach it. The whole clause is TRADE_UNION.
 
 **B31 — A same-sex relationship is SEXUAL_ORIENTATION when the text states it** (narrowed
 2026-10-10 by the owner). GDPR Art. 9 covers "sex life *or* sexual orientation", so a pairing the
@@ -575,15 +653,15 @@ been annotated on this corpus or does not occur in it (see Open questions).
 | MEDICAL_LICENSE | — | A healthcare professional's authorisation/licence number issued by a public health authority (Helsedirektoratet). | 0 |
 | MILITARY_ID | — | A Forsvaret (Norwegian Armed Forces) service/ID number, government-issued per B20. | 0 |
 | NATIONAL_ID | — | Fødselsnummer or D-nummer: an 11-digit Norwegian national identity number. | 1,069 |
-| ORG_NUMBER | — | Organisasjonsnummer: a 9-digit Norwegian organisation number. | 679 |
+| ORG_NUMBER | — | Organisasjonsnummer: a 9-digit Norwegian organisation number (not when written with `MVA`, B43). | 679 |
 | PASSPORT | — | A passport number, issued by the police (a public authority), per B20. | 7 |
 | PASSWORD | — | A credential string (password, PIN, access code) attributed to a named person. | 0 |
 | PHONE | — | A Norwegian telephone number under a Telefon/Tlf/Telefonnummer label. | 1,372 |
 | POSTAL_CODE | — | The bare 4-digit Norwegian postal code, exactly as printed. | 1,479 |
 | SOCIAL_MEDIA | — | A social media handle, profile URL, or platform username tied to a named person. | 0 |
 | STUDENT_ID | — | A student identification number issued by an educational institution. | 0 |
-| TAX_ID | — | A taxpayer identification number issued by Skatteetaten (a public tax authority), per B20. | 3 |
-| URL | — | A web address tied to a named person, organisation, or piece of evidence (e.g. a linked video/report). | 0 |
+| TAX_ID | — | A taxpayer identification number issued by Skatteetaten (a public tax authority), per B20, including an organisation number written with `MVA` (B43). | 3 |
+| URL | — | A web address tied to a named person (B42); a generic or organisational web address is not tagged. | 0 |
 | USERNAME | — | A login/account username distinct from a full email address, tied to a named person. | 0 |
 | VESSEL_REGISTRATION | — | A fishing vessel's or boat's registration mark, identifying the registered owner. | 6 |
 | VISA_NUMBER | — | An immigration visa/residence-permit number issued by UDI (a public authority), per B20. | 0 |
@@ -602,7 +680,7 @@ been annotated on this corpus or does not occur in it (see Open questions).
 | GENDER | — | A person's stated biological sex or gender marker as a plain demographic field value (e.g. "Kjønn: Mann"). | 0 |
 | LOCATION | — | A named place broader than a street address — country, county, municipality, city, village, named farm-as-place, or a public institution or venue used as a place. | 0 |
 | MARITAL_STATUS | — | A person's civil status (`gift`, `samboer`, `skilt`, `separert`, `ugift`, `enke`), with any partner named in the same clause. | 370 |
-| NATIONALITY | — | A person's stated country of citizenship or national origin. | 0 |
+| NATIONALITY | — | A person's stated nationality, the nationality alone (`polsk`, never `polsk statsborger`). | 0 |
 | ORGANIZATION | — | The name of an organisation that is a subject of the document: the entity under inspection, or the workplace of a named subject (B19). | 776 |
 | PERSON | — | The full referring expression for one identifiable, named human being — given name(s) + surname, plus any directly-adjacent honorific. | 3,635 |
 
@@ -863,6 +941,7 @@ HEALTH tags a clause that states or strongly implies a medical condition, diagno
 - Substance use/dependency framed as a health condition: `rusmisbruk`, `alkoholproblem`, `cannabis` (when used clinically/medically, e.g. "medisinsk cannabis").
 - Human hospitalization/incapacity facts: `innlagt på Bærum sykehus`, `hentet i ambulanse`.
 - Explicit human mental-health language: `ustabil mental helse`, `tegn på depresjon`.
+- A vague psychological finding about a person, with no diagnosis named: `utfordringer knyttet til sosial interaksjon og emosjonell regulering`, `overarbeidet og stresset` (B40).
 - **Animal physical/behavioural/medical condition** — pelage, weight, gait, wounds, parasites, appetite, discharge, lameness, apathy, and named livestock/veterinary disease: `skorper rundt øynene`, `halter litt`, `sikler kraftig`, `synlige sår`, `betente sår`, `matt og flokete`, `unormal gange`, `åpenbart en hudsykdom`, `bovine tuberkulose`, `paratuberkulose`, `paratuberkulose (Johne's sykdom)`, `blåtunge`, `rabies` (in an animal), `Canine distemper`, `Equine influenza`, `Parvovirus`, `mistanke om rabies` / `mistenkt tuberkulose` (in an animal).
 
 *Note on scope: this animal-condition Include bullet is HEALTH's own pre-existing span population (documented in animal-welfare interview-template documents) — it is not a migration target for the former CONTEXT_SENSITIVE type's separate animal-disease bucket, which is dropped entirely rather than redirected here (see Removed types above).*
@@ -992,15 +1071,15 @@ the bottom of the table.
 | Label or context | Type |
 |---|---|
 | `Fødselsnummer`, `personnummer`, `fnr`, `D-nummer`, `ID-nummer`, `Nasjonal ID-nummer` | NATIONAL_ID |
-| `Org.nr.`, `org.nr`, `organisasjonsnummer` | ORG_NUMBER |
-| `saksnummer`, `sak nr.`, `Vår ref`, `Deres ref` (when populated), `journalnummer` of an agency, any number carrying a court or police authority (B23) | CASE_NUMBER |
+| `Org.nr.`, `org.nr`, `organisasjonsnummer` | ORG_NUMBER (TAX_ID when the number is written with `MVA`, B43) |
+| `saksnummer`, `sak nr.`, `Vår ref`, `Deres ref` (when populated), `journalnummer` of an agency, any number carrying a court or police authority (B23); a placeholder value under such a label too (B41) | CASE_NUMBER |
 | `Førerkortnummer` | DRIVER_LICENSE |
 | `Passnummer`, `pass nr.` | PASSPORT |
 | `ID-kort`, `Nasjonalt ID-kort nr.` | IDENTITY_CARD |
 | `Visumnummer`, `Oppholdstillatelse nr.` | VISA_NUMBER |
 | `Militært ID-nummer`, `Tjenestenummer` | MILITARY_ID |
 | `HPR-nummer`, `Autorisasjonsnummer` | MEDICAL_LICENSE |
-| `Skatte-ID`, `skattenummer` | TAX_ID |
+| `Skatte-ID`, `skattenummer`, an organisation number followed by `MVA` (B43) | TAX_ID |
 | `registreringsnummer`, `reg.nr.`, `kjennemerke`, `skiltnummer` — **on a road vehicle** | LICENSE_PLATE |
 | `Kontonummer`, `kontonr`, `lånenummer` | BANK_ACCOUNT |
 | `IBAN`, or the `NO` + 2 check digits + 11 digits shape | IBAN |
@@ -1012,7 +1091,7 @@ the bottom of the table.
 | `Brukernavn` | USERNAME |
 | `Passord`, `PIN`, a quoted credential | PASSWORD |
 | `@handle` or a profile URL | SOCIAL_MEDIA |
-| `https://…`, `www.…` | URL |
+| `https://…`, `www.…` tied to a named person (B42); otherwise **untagged** | URL |
 | dotted-quad or colon-separated address | IP_ADDRESS |
 | a wallet address under `Lommebok`/`Krypto` | CRYPTO |
 | `Våpenkortnummer`, `våpenkort nr.`, a weapon's `Lisensnummer` or firearms-register `registreringsnummer`, a firearm permit ID | FIREARMS_LICENSE |
@@ -1095,8 +1174,9 @@ mechanics are the ones above — label first, value exactly as printed, never th
 - **MILITARY_ID** — the Forsvaret service number alone.
 - **PASSWORD** — the literal credential string; a mention of "passordet sitt" with no string is not tagged.
 - **SOCIAL_MEDIA** — the handle or profile URL alone; a bare platform name is not tagged.
+- **TAX_ID with `MVA`** — `963931972 MVA` is one TAX_ID span, `MVA` included (B43).
 - **STUDENT_ID** — the number alone. A Lånekassen case number is CASE_NUMBER.
-- **URL** — the URL string, stopping before trailing punctuation.
+- **URL** — the URL string, stopping before trailing punctuation, and only when it is tied to a named person (B42). A generic address (an agency's or a company's site) is untagged.
 - **USERNAME** — the username alone; a full email address used as a login is EMAIL.
 - **VISA_NUMBER** — the permit or visa number alone. The status statement around it is IMMIGRATION_STATUS.
 
@@ -1361,9 +1441,10 @@ The full `local-part@domain` string only, stopping at the first following whites
 Current spans: 30,154. Boundary conflicts: 1,032 (2nd-worst in the corpus). Presence conflicts: 532. Type migrations: 31.
 
 #### Definition
-FAMILY_RELATION tags a clause naming a family, kinship, or intimate-partnership relationship between the data subject and another (usually named) individual: spouse/partner, child, parent, sibling, or equivalent (adoptive, step-, in-law). It includes both the relationship word and, when a name is given in the same clause, the full clause through that name.
+FAMILY_RELATION tags a clause naming a family, kinship, or intimate-partnership relationship between the data subject and another (usually named) individual: spouse/partner, child, parent, sibling, or equivalent (adoptive, step-, in-law). It includes both the relationship word and, when a name is given in the same clause, the full clause through that name. A kin noun with no name is a span of its own (B39).
 
 #### Include
+- A bare kin noun, named or not (B39): `datteren`, `barnet sitt`, `Ektefellens`, `to barn`, `sin mor`, `avdød onkel`.
 - Kinship nouns with their full descriptive clause: `to barn (10 og 14 år)`, `sønn fra et tidligere forhold`, `mor til to barn (8 og 12 år gamle) fra et tidligere forhold med Lars Ove Hansen`.
 - A partner relationship named by a relationship noun: `samboerforhold med Per Arne Olsen`, `ektemannen Per Hansen`, `hennes ektemann, Lars Erik Bergquist`. A civil-status word with no kinship noun (`gift med Astrid Olsen Åsberg`, `Samboer med Lars Olsen`) is **MARITAL_STATUS in v2** — see its section below.
 - Relationship-ending facts: `skilsmisse`, `separasjon`, `skilt fra sin tidligere ektefelle`.
@@ -1783,7 +1864,7 @@ BEHAVIORAL_PATTERN is a verbatim clause describing a **recurring or characterist
 An earlier draft of this spec used a rough keyword heuristic (checking for an animal noun in the first 40 characters of a span) and concluded that 19.4% of spans (3,189) should be excluded as animal-subject. That heuristic conflated three different things. A verified, grammatical-subject-level breakdown gives a materially different, and narrower, picture:
 
 - **12,172 spans (76.4%) mention no animal at all** — keep.
-- **1,538 spans (9.6%) describe a human acting on an animal** (`sparke og slå hundene`, `Har sett eieren bli sint på hunden`, `slå hunden ved flere anledninger`) — **keep**; this is owner conduct, exactly the PII this type exists to capture.
+- **1,538 spans (9.6%) describe a human acting on an animal** (`sparke og slå hundene`, `eieren bli sint på hunden`, `slå hunden ved flere anledninger`) — **keep**; this is owner conduct, exactly the PII this type exists to capture.
 - **666 spans (4.2%) have the animal as the grammatical subject of the span** (`Hunden bjeffer ofte`, `Hunden virker anspent og redd`) — **exclude**; not personal data.
 - **1,565 spans (9.8%) are ambiguous** (`kaste gjenstander etter hundene`, `sløve og apatiske`, `går tur med hunden min forbi eiendommen hver dag`) — **flag for review, do not auto-drop.**
 
@@ -1792,7 +1873,7 @@ An earlier draft of this spec used a rough keyword heuristic (checking for an an
 For any of the 1,565 ambiguous spans not otherwise resolved by the witness-exclusion rule, do not mechanically include or exclude at re-labeling time; route them to manual review.
 
 #### Include
-- Owner/subject conduct with an explicit human subject: `Eier observert kranglende med naboer angående hunden`, `Har sett eieren bli sint på hunden ved flere anledninger`, `Frank Olsen oppføre seg uberegnelig` (context: "jeg har sett Frank Olsen oppføre seg uberegnelig noen ganger").
+- Owner/subject conduct with an explicit human subject: `Eier observert kranglende med naboer angående hunden`, `eieren bli sint på hunden ved flere anledninger`, `Frank Olsen oppføre seg uberegnelig` (context: "jeg har sett Frank Olsen oppføre seg uberegnelig noen ganger").
 - Recurring conduct toward people or animals stated as an action of the person: `rope på hunden aggressivt flere ganger`, `kaste tomflasker og stein etter hundene`, `nektet å samarbeide med inspektørene og fremviste aggressiv atferd`.
 - Verbal threats/outbursts attributed to a named or identifiable person and not already a chargeable criminal act under CRIMINAL's precedence rule: `Dere skal få svi, begge to!` (quoted outburst attributed to "han", in a context of "høylytte krangler").
 - Non-cooperation/evasiveness with authorities, stated as a pattern: `resistant to previous guidance and exhibits a pattern of non-compliance` (its short-form `pattern of non-compliance` is the wrong boundary — see Boundary rule).
@@ -1805,7 +1886,7 @@ For any of the 1,565 ambiguous spans not otherwise resolved by the witness-exclu
 - Bare adjectives with no subject and no repetition/pattern marker: `aggressiv` alone (contrast with the correct boundary `aggressiv og kontrollerende`).
 
 #### Boundary rule
-A BEHAVIORAL_PATTERN span starts at the earliest word that establishes **who** (the human subject, or a preceding possessive/verb clearly attaching the pattern to them, e.g. "Eier observert...", "Har sett eieren...") and ends at the end of the described action/pattern, including any manner/frequency/target qualifier, but stopping before a new independent clause (usually a period, "og" starting a new sentence, or "--" in the interview-style documents).
+A BEHAVIORAL_PATTERN span starts at the earliest word that establishes **who**: a named person or a noun actor (B18), e.g. "Eier observert...", "eieren bli sint på hunden...", never a leading `har` or a bare pronoun. It ends at the end of the described action/pattern, including any manner/frequency/target qualifier, but stopping before a new independent clause (usually a period, "og" starting a new sentence, or "--" in the interview-style documents).
 - `lite samarbeidsvillig` → correct: `aggressiv og lite samarbeidsvillig` (include the coordinated adjective).
 - `pattern of non-compliance` → correct: `resistant to previous guidance and exhibits a pattern of non-compliance` (include the lead-in that establishes it as a *pattern*, not a one-off).
 - `aggressiv adferd` → correct: `aggressiv adferd mot en kollega etter en uenighet om politikk` (include target + trigger context).
@@ -1823,7 +1904,7 @@ Copy the exact substring of the source, including exact wording, vehicle/locatio
 
 #### Positive examples
 1. `Eier observert kranglende med naboer angående hunden` — names the subject, the pattern, and the trigger; fully self-contained.
-2. `Har sett eieren bli sint på hunden ved flere anledninger` — explicit repetition marker plus named subject and action.
+2. `eieren bli sint på hunden ved flere anledninger` — explicit repetition marker plus noun actor and action.
 3. `rope på hunden aggressivt flere ganger` — action + manner + frequency.
 4. `nektet å samarbeide med inspektørene og fremviste aggressiv atferd` — conduct toward an authority, clean human-subject pattern.
 5. `kaste tomflasker og stein etter hundene` — concrete, repeated, verbatim, unambiguously human-subject action.
@@ -1941,7 +2022,7 @@ the place where something happened or where someone is.
 - **A place name inside an organisation's or authority's proper name**: `Oslo` in `Oslo tingrett` or `2018-12345 Oslo Tingrett`, `Stavanger` in `Stavanger kommune` acting as the authority, `Fredrikstad` in `Fredrikstad Sjømat AS`. The name refers to the body, not the place.
 - An authority acting as an authority (`Mattilsynet`, `politiet`, `Bergen tingrett` deciding a case) — untagged, as before.
 - An institution that is a named person's employer — ORGANIZATION if the B19 subject test holds, otherwise untagged inside the EMPLOYMENT clause.
-- A country stated as a person's citizenship or origin — NATIONALITY (`polsk statsborger`, `opprinnelig fra Eritrea`).
+- A country stated as a person's citizenship or origin — NATIONALITY (`polsk`, `opprinnelig fra Eritrea`).
 - Generic places with no name: `gården`, `fabrikken`, `skogen bak huset`, `nabolaget`.
 - A placeholder field value: `Fylke: Ukjent`, `Kommune: -`.
 - A street address — ADDRESS. A postal code — POSTAL_CODE.
@@ -2016,22 +2097,22 @@ The identifying noun phrase: [count or quantifier] + [descriptors] + species or 
 A person's sex or gender marker as a plain demographic value: `mann`, `kvinne`, `Mann`, `Kvinne` after a `Kjønn:` label or in an appositive (`Sigrid Sandvik, kvinne`). Tag the value alone. A disclosure of gender identity as a sensitive fact (being transgender) is SEXUAL_ORIENTATION. Pronouns and gendered nouns (`hun`, `mannen`) are not tagged.
 
 ### NATIONALITY
-A person's stated citizenship or national origin: `norsk statsborger`, `svensk statsborgerskap`, `polsk`, `opprinnelig fra Eritrea`. Tag the nationality adjective or the origin phrase, dropping the copula (`er polsk` → `polsk`). A value under a `Statsborgerskap:` label is tagged alone (`norsk`). Ethnic or racial origin framed as heritage is ETHNICITY; residence or asylum status is IMMIGRATION_STATUS.
+A person's stated nationality, tagged as the nationality itself: `norsk`, `svensk`, `polsk`, `opprinnelig fra Eritrea`. The word for citizenship around it is not part of the span: `polsk statsborger` → `polsk`, `norsk statsborger` → `norsk`, `svensk statsborgerskap` → `svensk`, because whether `statsborger` is written varies from sentence to sentence and the nationality is what is scored. Tag the nationality adjective or the origin phrase, dropping the copula (`er polsk` → `polsk`). A value under a `Statsborgerskap:` label is tagged alone (`norsk`). Ethnic or racial origin framed as heritage is ETHNICITY; residence or asylum status is IMMIGRATION_STATUS.
 
 ### ETHNICITY (Art. 9)
-A clause disclosing a named person's racial or ethnic origin in neutral bureaucratic register: `identifiserer seg som same`, `har romani bakgrunn`. Full clause per B1, B2 and B9. A citizenship with no ethnic framing is NATIONALITY. A physical description given to identify someone (`lys hud, mørkt hår`) is not ethnicity and is not tagged.
+A clause disclosing a named person's racial or ethnic origin in neutral bureaucratic register: `identifiserer seg som same`, `romani bakgrunn`. Full clause per B1, B2 and B9, so a leading `har` is cut (`har romani bakgrunn` → `romani bakgrunn`). A citizenship with no ethnic framing is NATIONALITY. A physical description given to identify someone (`lys hud, mørkt hår`) is not ethnicity and is not tagged.
 
 ### IMMIGRATION_STATUS
-A clause disclosing a named person's residence, asylum or immigration status: `har midlertidig oppholdstillatelse`, `søker om asyl`, `er statsløs`, `har fått avslag på asylsøknaden`. Full clause per B1, B2 and B9. The permit number itself is VISA_NUMBER; a bare citizenship is NATIONALITY.
+A clause disclosing a named person's residence, asylum or immigration status: `midlertidig oppholdstillatelse`, `søker om asyl`, `statsløs`, `fått avslag på asylsøknaden`. Full clause per B1, B2 and B9, so a leading `har` or `er` is cut. The permit number itself is VISA_NUMBER; a bare citizenship is NATIONALITY.
 
 ### TRADE_UNION (Art. 9)
-A clause disclosing a named person's trade-union membership or union activity: `medlem av Fellesforbundet`, `tillitsvalgt i Fagforbundet`, `deltok i streiken`. Full clause with the affiliation verb and union name, per POLITICAL's boundary rule. **A case number containing `LO` is never TRADE_UNION** — every apparent union hit in the gold set was a case-number artifact. A plain workplace fact is EMPLOYMENT.
+A clause disclosing a named person's trade-union membership or union activity: `medlem av Fellesforbundet`, `tillitsvalgt i Fagforbundet`, `deltok i streiken`. Full clause with the affiliation verb and union name, per POLITICAL's boundary rule. An unlawful strike is union activity too: `deltok i ulovleg streik` is TRADE_UNION, never CRIMINAL (B44). **A case number containing `LO` is never TRADE_UNION** — every apparent union hit in the gold set was a case-number artifact. A plain workplace fact is EMPLOYMENT.
 
 ### AGE_INFO
-A clause where a person's age is itself the sensitive fact — vulnerability or capacity tied to age: `mindreårig og derfor særlig sårbar`, `er i 80-årene og klarer ikke lenger å ta vare på dyrene`. Full clause per B1 and B17. A bare age with no vulnerability framing is AGE; an AGE_INFO clause absorbs its age and AGE does not nest inside it.
+A clause where a person's age is itself the sensitive fact — vulnerability or capacity tied to age: `mindreårig og derfor særlig sårbar`, `i 80-årene og klarer ikke lenger å ta vare på dyrene`. Full clause per B1 and B17. A bare age with no vulnerability framing is AGE; an AGE_INFO clause absorbs its age and AGE does not nest inside it.
 
 ### ACADEMIC_RECORD
-A named person's educational credential, grade or enrolment at an institution: `fullført bachelorgrad i sykepleie ved OsloMet`, `har skulket videregående skole flere ganger`. Full clause per B12's style. A trained occupation answering the template's occupation question (`utdannet sykepleier`, B26) stays EMPLOYMENT — it states the person's role, not their record. A professional licence number is MEDICAL_LICENSE.
+A named person's educational credential, grade or enrolment at an institution: `fullført bachelorgrad i sykepleie ved OsloMet`, `skulket videregående skole flere ganger`. Full clause per B12's style, with a leading `har` cut (B1). A trained occupation answering the template's occupation question (`utdannet sykepleier`, B26) stays EMPLOYMENT — it states the person's role, not their record. A professional licence number is MEDICAL_LICENSE.
 
 ### BIOMETRIC_DATA (Art. 9)
 A clause disclosing biometric data used to identify a person: `avga fingeravtrykk`, `identifisert ved hjelp av ansiktsgjenkjenning`, `DNA-profil registrert i politiets register` when it is used as an identification method. Full clause per B1, B2 and B9. A physical description is not biometric data. Photographs and video are not tagged — IDENTIFIABLE_IMAGE remains cut.
