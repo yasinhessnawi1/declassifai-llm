@@ -232,7 +232,8 @@ def load_teacher(path: str) -> Tuple[List[dict], dict]:
 
 # -- per-type trust -----------------------------------------------------------------
 
-def trust_table(teacher: List[dict], slice_recs: List[dict], types: Sequence[str]) -> dict:
+def trust_table(teacher: List[dict], slice_recs: List[dict], types: Sequence[str],
+                scope_out: Sequence[str] = ()) -> dict:
     """Decide, per type, whether the teacher's labels can be trusted as positives and negatives.
 
     The method is `qa_teacher_labels`: spans per document in the teacher labels against the
@@ -240,6 +241,13 @@ def trust_table(teacher: List[dict], slice_recs: List[dict], types: Sequence[str
     labels it at least TRUST_MIN_RATE spans per document and its rate is within TRUST_BAND of
     the slice's. The ratio is also given against slice_v2 alone, and with a 95% interval
     from the slice's span count (the teacher side has thousands of documents).
+
+    Args:
+        teacher: Teacher records.
+        slice_recs: Human-annotated slice records.
+        types: The types to decide on.
+        scope_out: Types scoped out by choice even where the rule trusts them; they are
+            marked untrusted with the reason, and the rule's own verdict is kept in `trusted_by_rule`.
 
     Returns:
         `{reference, thresholds, table, trusted, scoped_out}`.
@@ -269,16 +277,20 @@ def trust_table(teacher: List[dict], slice_recs: List[dict], types: Sequence[str
             trusted, why = False, f"ratio {ratio:.2f} outside {TRUST_BAND[0]}-{TRUST_BAND[1]}"
         else:
             trusted, why = True, "ok"
+        by_rule = trusted
+        if trusted and etype in scope_out:
+            trusted, why = False, "scoped out explicitly (--scope-out); trusted by the rule"
         table[etype] = {
             "teacher_spans_per_doc": round(t, 4), "slice_spans_per_doc": round(s, 4),
             "slice_spans": n_sp, "ratio": None if ratio is None else round(ratio, 3),
             "ratio_ci95": ci, "ratio_slice_v2_only": None if ratio1 is None else round(ratio1, 3),
-            "trusted": trusted, "reason": why,
+            "trusted": trusted, "trusted_by_rule": by_rule, "reason": why,
         }
     return {
         "method": "tools/qa_teacher_labels.py rates(): distinct spans per document; teacher docs "
                   "vs slice documents inside the teacher's character-length range",
         "thresholds": {"min_teacher_spans_per_doc": TRUST_MIN_RATE, "ratio_band": list(TRUST_BAND)},
+        "scope_out_explicit": sorted(scope_out),
         "reference": {"teacher_documents": len(teacher), "length_range_chars": [lo, hi],
                       "slice_documents": n_slice, "slice_v2_documents": len(matched_v1),
                       "slice_sets": "slice_v2 + slice2_v2 (annotator1 files)"},
@@ -477,6 +489,9 @@ def main() -> None:
     parser.add_argument("--corpus-override", default="none",
                         help="with --teacher: v2 types (comma list, or `trusted`) whose teacher labels "
                              "are replaced by the cleaned legacy corpus labels; default none")
+    parser.add_argument("--scope-out", default="",
+                        help="with --teacher: comma list of v2 types to scope out of every teacher example "
+                             "even though the trust rule passes them (recorded in the manifest)")
     parser.add_argument("--corpus", default="data/combined_data.jsonl")
     parser.add_argument("--out-dir", default="data/processed")
     parser.add_argument(
@@ -539,7 +554,10 @@ def main() -> None:
         sources["teacher"] = source_record([args.teacher], len(teacher)) | {"read": tcounts}
         print(f"teacher (-> train)      : {len(teacher):,} documents, {tcounts.get('spans', 0):,} spans "
               f"({tcounts.get('non_verbatim_spans_dropped', 0)} non-verbatim dropped)")
-        trust = trust_table(teacher, sliced, sorted(V2_TYPES))
+        scope_out = {t.strip() for t in args.scope_out.split(",") if t.strip()}
+        if scope_out - V2_TYPES:
+            raise SystemExit(f"FATAL: --scope-out: not v2 types: {sorted(scope_out - V2_TYPES)}")
+        trust = trust_table(teacher, sliced, sorted(V2_TYPES), sorted(scope_out))
         manifest["trust"] = trust
         override = parse_override(args.corpus_override)
         scope = sorted(set(trust["trusted"]) | override)
@@ -574,6 +592,8 @@ def main() -> None:
                 len(v) for r in teacher for t, v in r["output"].items() if t not in scope),
         }
         manifest["teacher_removed_before_split"] = dict(drop)
+        if scope_out:
+            print(f"  scoped out explicitly: {', '.join(sorted(scope_out))}")
         print(f"  trusted types ({len(trust['trusted'])}): {', '.join(trust['trusted'])}")
         print(f"  scoped out    ({len(trust['scoped_out'])}): {', '.join(trust['scoped_out'])}")
         if not args.skip_compare:
