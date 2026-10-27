@@ -171,12 +171,12 @@ def load_annotated(patterns: List[str], label_source: str = "annotated") -> List
 def load_texts(patterns: List[str]) -> Tuple[List[str], List[str]]:
     """Read the `text_input` of every record in files matched by the patterns.
 
-    Lines without a `text_input` (run metadata) are skipped.
+    Run-metadata files (`*_meta.jsonl`) and lines without a `text_input` are skipped.
 
     Returns:
         (texts, files).
     """
-    texts, files = [], expand(patterns)
+    texts, files = [], [f for f in expand(patterns) if not f.endswith("_meta.jsonl")]
     for path in files:
         for line in open(path, encoding="utf-8"):
             line = line.strip()
