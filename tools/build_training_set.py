@@ -118,7 +118,8 @@ def source_record(files: Sequence[str], docs: int) -> dict:
     for path in files:
         outer.update(f"{path}\t{sha256_file(path)}\n".encode())
     return {"files": len(files), "sha256": outer.hexdigest(), "documents": docs,
-            "paths": list(files) if len(files) <= 8 else [files[0], "...", files[-1]]}
+            "paths": list(files) if len(files) <= 8 else [files[0], "...", files[-1]],
+            "git": paths_git(files)}
 
 
 def git_state() -> dict:
@@ -127,6 +128,17 @@ def git_state() -> dict:
         return subprocess.run(["git", "-C", ROOT, *cmd], capture_output=True, text=True).stdout.strip()
     return {"commit": run("rev-parse", "HEAD"), "branch": run("rev-parse", "--abbrev-ref", "HEAD"),
             "dirty_tracked_files": [l[3:] for l in run("status", "--porcelain", "--untracked-files=no").splitlines()]}
+
+
+def paths_git(files: Sequence[str]) -> dict:
+    """Return the last commit that touched these files, and the ones that differ from it."""
+    def run(*cmd: str) -> str:
+        return subprocess.run(["git", "-C", ROOT, *cmd], capture_output=True, text=True).stdout.strip()
+    if not files:
+        return {}
+    dirty = [l[3:] for l in run("status", "--porcelain", "--", *files).splitlines()]
+    return {"last_commit": run("log", "-1", "--format=%h %cd %s", "--date=short", "--", *files),
+            "files_changed_since_commit": dirty}
 
 
 # -- readers ------------------------------------------------------------------------
