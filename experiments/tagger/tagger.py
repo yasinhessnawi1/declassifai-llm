@@ -262,12 +262,29 @@ def train(args):
         random.shuffle(items)
         model.train()
         for i in range(0, len(items), args.batch):
-            ids, att, lab = collate(items[i:i + args.batch], tok.pad_token_id)
-            ids, att, lab = ids.to(dev), att.to(dev), lab.to(dev)
-            with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=dev == "cuda"):
-                logits = model(ids, att)
-            loss = lossf(logits.float().reshape(-1, 3), lab.reshape(-1))
-            opt.zero_grad(); scaler.scale(loss).backward()
+            batch = items[i:i + args.batch]
+            opt.zero_grad()
+            if args.micro_batch and args.micro_batch < len(batch):
+                # Same optimiser step as one batch: the windows are run in chunks and the summed
+                # loss is divided by the labelled positions of the whole batch.
+                n_valid = max(1, sum(int((y != -100).sum()) for _, y in batch))
+                loss = 0.0
+                for j in range(0, len(batch), args.micro_batch):
+                    ids, att, lab = collate(batch[j:j + args.micro_batch], tok.pad_token_id)
+                    ids, att, lab = ids.to(dev), att.to(dev), lab.to(dev)
+                    with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=dev == "cuda"):
+                        logits = model(ids, att)
+                    part = nn.functional.cross_entropy(logits.float().reshape(-1, 3), lab.reshape(-1),
+                                                       ignore_index=-100, reduction="sum") / n_valid
+                    scaler.scale(part).backward()
+                    loss = loss + part.detach()
+            else:
+                ids, att, lab = collate(batch, tok.pad_token_id)
+                ids, att, lab = ids.to(dev), att.to(dev), lab.to(dev)
+                with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=dev == "cuda"):
+                    logits = model(ids, att)
+                loss = lossf(logits.float().reshape(-1, 3), lab.reshape(-1))
+                scaler.scale(loss).backward()
             scaler.unscale_(opt); torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             scaler.step(opt); scaler.update(); sched.step(); step += 1
             if step % 100 == 0:
@@ -332,6 +349,9 @@ def main():
     t.add_argument("--max-len", type=int, default=512)
     t.add_argument("--stride", type=int, default=128)
     t.add_argument("--upsample", type=int, default=3)
+    t.add_argument("--micro-batch", type=int, default=None,
+                   help="run each batch in chunks of this many windows (gradient accumulation, "
+                        "same optimiser step) to fit long windows in memory")
     t.add_argument("--seed", type=int, default=42)
     t.add_argument("--gpu-fraction", type=float, default=0.2,
                    help="cap on this process's share of GPU memory (shared GPU)")
