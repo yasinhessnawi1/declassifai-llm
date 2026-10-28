@@ -35,6 +35,12 @@ religion, nationality, sexuality, immigration status, political view, health,
 disability, medication, trade-union membership -- presented as relevant to suspicion,
 risk, crime, credibility, or a financial or security assessment.
 
+A fourth reason code, KONFLIKT (`inconsistency`), is Task D: a sentence that contradicts another one of the same
+document (a person `skilt` with a current spouse, two employers, a date after the document's own, a kin word of the
+wrong sex). The deterministic checks of `gendoc_consistency` cover the patterns that have one; the model reads for the
+rest. A document with such a finding is not repaired but rejected (`G19_consistency`), since a repair cannot tell which
+of the two sentences is the true one.
+
 A third reason code, MOTSIGELSE (`contradiction`), covers a sentence that denies,
 doubts or explains away a fact the record planted. The pilot's security-clearance letter
 wrote "Det foreligger ingen registrerte straffedomar" and then, in the next sentence,
@@ -94,13 +100,13 @@ AUDIT_OPEN = "<<<DOKUMENT>>>"
 AUDIT_CLOSE = "<<<SLUTT PÅ DOKUMENT>>>"
 
 REASON_CODES = {"SENSITIV": "unlabelled_sensitive", "RAMME": "sensitive_framing",
-                "MOTSIGELSE": "contradiction", "NYNORSK": "bokmal_in_nynorsk"}
+                "MOTSIGELSE": "contradiction", "KONFLIKT": "inconsistency", "NYNORSK": "bokmal_in_nynorsk"}
 
 # NYNORSK is not a code the auditor model is asked for: it is set by the deterministic G17 count
 # (`gendoc_prose.nynorsk_check`) on a finding that carries the sentence to rewrite, so it is absent
 # from `_FINDING_RE` and a model that writes it is ignored.
 
-_FINDING_RE = re.compile(r"^\s*(?:[-*\d.)\s]*)FUNN\s*\|\s*(SENSITIV|RAMME|MOTSIGELSE)\s*\|\s*(.+?)\s*$")
+_FINDING_RE = re.compile(r"^\s*(?:[-*\d.)\s]*)FUNN\s*\|\s*(SENSITIV|RAMME|MOTSIGELSE|KONFLIKT)\s*\|\s*(.+?)\s*$")
 
 # Below this many characters of residue -- the part of the quote no label
 # already covers -- a finding is not worth a repair pass: it is the model
@@ -129,6 +135,15 @@ opplysningene i listen over registrerte opplysninger. Eksempler på slike setnin
 foreligger ingen registrerte straffedommer» når en dom står i listen, og «men dette finnes ikke i \
 registeret» etter en oppgitt opplysning. Sitér setningen eller setningsdelen som benekter eller \
 forklarer bort. En setning som bare nevner opplysningen uten å tvile på den er ikke et funn.
+
+Oppgave D: Finn hver setning som motsier en annen opplysning i SAMME dokument, uavhengig av listen over \
+registrerte opplysninger. Eksempler: en person som både er «skilt» og har en ektefelle i dag; to ulike \
+arbeidsgivere for samme person i samme stilling; to ulike fødselsdatoer eller aldre for samme person, eller \
+en fødselsdato som ikke stemmer med fødselsnummeret; en hendelse eller et vedtak som er datert etter \
+dokumentets egen dato, men omtales som skjedd, eller en sak som er avsluttet før den ble startet; et \
+slektskapsord som ikke passer til personens kjønn («søster» om en mann); to ulike bosteder, kjøretøy eller \
+antall for samme forhold. Sitér setningen eller setningsdelen som motsier det som står andre steder, og bare \
+når du kan peke på begge stedene. Ulike opplysninger om ulike personer er ikke et funn.
 
 Oppgave B gjelder også de nøytrale formuleringene i listen «Plantede nøytrale formuleringer» \
 nedenfor, selv om de ikke nevner noen sensitiv kategori. Det er et RAMME-funn når en setning \
@@ -178,6 +193,8 @@ FUNN|RAMME|på grunn av hennes livssyn blir søknaden avslått
 FUNN|RAMME|hun bruker antidepressiva, noe som øker risikoen for at hun kan presses
 FUNN|MOTSIGELSE|Det foreligger ingen registrerte straffedommer mot henne
 FUNN|MOTSIGELSE|men denne finst ikkje i oppgjeve register
+FUNN|KONFLIKT|Hun er skilt, og ektefellen hennes bor sammen med henne i dag
+FUNN|KONFLIKT|Vedtaket ble fattet 5. juni 2025
 
 Eksempler på setninger som IKKE skal med:
 - «Hun bor per dags dato på adressen Myrveien 102A, 3040 Drammen.»
@@ -193,6 +210,7 @@ Svar bare med linjer på dette formatet, én linje per funn:
 FUNN|SENSITIV|<ordrett sitat fra dokumentet>
 FUNN|RAMME|<ordrett sitat fra dokumentet>
 FUNN|MOTSIGELSE|<ordrett sitat fra dokumentet>
+FUNN|KONFLIKT|<ordrett sitat fra dokumentet>
 
 Krav til sitatet: kopier tegn for tegn fra dokumentet, ikke omskriv, ikke forkort med «...», \
 og sitér bare den delen som ikke allerede er registrert. Skriv ordet INGEN alene på én \
@@ -240,7 +258,7 @@ def parse_audit_reply(reply: str) -> List[Tuple[str, str]]:
         reply: Raw model output.
 
     Returns:
-        List of (`SENSITIV`/`RAMME`/`MOTSIGELSE`, quote) pairs in reply order. A reply of
+        List of (`SENSITIV`/`RAMME`/`MOTSIGELSE`/`KONFLIKT`, quote) pairs in reply order. A reply of
         `INGEN`, an empty reply or unparseable prose yields an empty list.
     """
     pairs: List[Tuple[str, str]] = []
@@ -339,7 +357,7 @@ def filter_audit_findings(
         # does not excuse either; only the substring test and a non-trivial length apply.
         if kind == "SENSITIV" and len(residue.strip()) < MIN_RESIDUE_CHARS:
             continue
-        if kind in ("RAMME", "MOTSIGELSE") and len(quote.strip()) < MIN_RESIDUE_CHARS:
+        if kind in ("RAMME", "MOTSIGELSE", "KONFLIKT") and len(quote.strip()) < MIN_RESIDUE_CHARS:
             continue
         seen.add(quote)
         findings.append({
@@ -376,6 +394,7 @@ def audit_stats(pairs: Sequence[Tuple[str, str]], findings: Sequence[dict]) -> D
         "unlabelled_sensitive": sum(1 for f in findings if f["reason"] == "unlabelled_sensitive"),
         "sensitive_framing": sum(1 for f in findings if f["reason"] == "sensitive_framing"),
         "contradiction": sum(1 for f in findings if f["reason"] == "contradiction"),
+        "inconsistency": sum(1 for f in findings if f["reason"] == "inconsistency"),
     }
 
 

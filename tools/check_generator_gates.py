@@ -92,6 +92,8 @@ import gendoc_data as data  # noqa: E402
 import gendoc_dataset as dataset_mod  # noqa: E402
 import gendoc_gates as gates  # noqa: E402
 import gendoc_prose as prose  # noqa: E402
+import gendoc_consistency as consistency  # noqa: E402
+import gendoc_recall as recall  # noqa: E402
 import gendoc_review as review  # noqa: E402
 import gendoc_identifiers as ident_mod  # noqa: E402
 import gendoc_genres as genres_mod  # noqa: E402
@@ -126,7 +128,7 @@ CASES: Dict[int, Tuple[str, Optional[str]]] = {
     14: ("postal", "G7_unplanned_pii"),
     15: ("checksum", "G4_checksum"),
     16: ("neardup", "G6_near_duplicate"),
-    17: ("wrong_dob", "G7_unplanned_pii"),
+    17: ("wrong_dob", "G19_consistency"),
     18: ("audit_elaboration", None),
     19: ("audit_framing", None),
     20: ("audit_clean", None),
@@ -276,7 +278,8 @@ class InjectingMock(MockBackend):
         outputs = super().generate(prompts, **kwargs)
         finished = []
         for i, (prompt, text) in enumerate(zip(prompts, outputs)):
-            is_generation = "\nAUDIT|1" not in prompt and "\nAUDIT_REPAIR|1" not in prompt
+            is_generation = ("\nAUDIT|1" not in prompt and "\nAUDIT_REPAIR|1" not in prompt
+                             and "\nRECALL|1" not in prompt and "\nINSERT|1" not in prompt)
             seed = int(re.search(r"SEED\|(\d+)", prompt).group(1))
             idx, attempt = divmod(seed - BASE_SEED * 100003, 97)
             ok = True
@@ -1306,6 +1309,10 @@ def section_cases(taxonomy_index, clause_bank, partition, out_dir: str) -> Tuple
            f"documents={len(docs)}/{len(states)} labels_located={located} sections_present={complete}")
     report("headings_vary", True in visible and False in visible or len(visible) < 6,
            f"headings_visible={visible.count(True)} flowing={visible.count(False)}")
+    report("one_missing_value_is_put_back_by_insertion",
+           stats.get("section_inserts", 0) >= 1 and stats.get("section_inserts_succeeded", 0) >= 1,
+           f"inserts={stats.get('section_inserts', 0)} succeeded={stats.get('section_inserts_succeeded', 0)} "
+           f"failed={stats.get('section_inserts_failed', 0)}")
     print(f"section run stats: {stats}")
     for d in docs:
         d.pop("state")
@@ -2389,7 +2396,7 @@ sys.argv = ["generate_documents.py"] + sys.argv[1:]
 sys.exit(gen.main())
 """
 
-_TIMING_KEYS = {"gen_seconds", "audit_seconds"}
+_TIMING_KEYS = {"gen_seconds", "audit_seconds", "tagger_seconds", "llm_seconds", "load_seconds"}
 
 
 def _strip_timing(value):
@@ -2977,6 +2984,419 @@ def role_word_checks(taxonomy_index, clause_bank: dict, partition: dict) -> bool
     return ok
 
 
+# ---------------------------------------------------------------------------
+# The recall auditor, the consistency gate, B18, the later-mention sweeps and the widened gates
+# ---------------------------------------------------------------------------
+
+class _Part4Mock(MockBackend):
+    """Adds one corruption to the first generation of each of the first `documents` documents.
+
+    The kinds: the recall auditor's (`recall_kin` a relative nothing labels, `recall_not_pii` a word the
+    tagger flags that is no data, `recall_not_verbatim` a decision whose span is not in the sentence,
+    `recall_undecided` a sentence the mock cannot decide, `recall_both_ways` one string accepted and
+    refused), the consistency gate's (`audit_conflict` the audit's own contradiction finding,
+    `date_after_document`, `sex_of_kin`, `divorced_with_spouse`) and the other gates' (`degenerate_list`,
+    `placeholder_address`, `status_statement`).
+    """
+
+    def __init__(self, kind: str, documents: int) -> None:
+        self.kind = kind
+        self.documents = documents
+        self.calls = 0
+
+    def generate(self, prompts, **kwargs):
+        outputs = super().generate(prompts, **kwargs)
+        for i, prompt in enumerate(prompts):
+            if any(tag in prompt for tag in ("\nAUDIT|1", "\nAUDIT_REPAIR|1", "\nREPAIR|", "\nSECTION|",
+                                              "\nINSERT|1", "\nRECALL|1")):
+                continue
+            self.calls += 1
+            if self.calls > self.documents:
+                continue
+            people = [line.split("|", 2)[2] for line in _manifest(prompt).splitlines() if line.startswith("VALUE|PERSON|")]
+            text = outputs[i].rstrip()
+            kind = self.kind
+            if kind == "recall_kin":
+                text += " Videre var onkelen til stede."
+            elif kind == "recall_not_pii":
+                text += " Generelt ble astma nevnt som en vanlig sykdom."
+            elif kind == "recall_not_verbatim":
+                text += " Hun har migrene."
+            elif kind == "recall_undecided":
+                text += " Han er usikker på magesår."
+            elif kind == "recall_both_ways":
+                text += " Videre var onkelen til stede. Generelt kan onkelen være en støtte."
+            elif kind == "audit_conflict":
+                text += " Dette er en opplysning som motsier det som står tidligere i dokumentet."
+            elif kind == "date_after_document":
+                text += " Vedtaket ble fattet 5. juni 2099."
+            elif kind == "sex_of_kin" and people:
+                text += f" {people[0]} er søster til Kari Hansen. {people[0]} er faren til Kari Hansen."
+            elif kind == "divorced_with_spouse":
+                text += " Hun er skilt. Hennes ektefelle bor i Oslo."
+            elif kind == "degenerate_list":
+                text += "\n\n" + "\n".join(
+                    f"{n}. Vedkommende har opplyst om {w}." for n, w in enumerate(
+                        "alder kjønn bosted arbeid studier helse økonomi familie opphold reise".split(), 1)) + "\n"
+            elif kind == "placeholder_address":
+                text += "\nAdresse: [Adresse mangler i oppgitt liste, settes derfor bort i blokken]"
+            elif kind == "status_statement":
+                text += " Dokumentet er under utarbeiding."
+            outputs[i] = text
+        return outputs
+
+
+def recall_and_consistency_checks(taxonomy_index, clause_bank: dict, partition: dict, gold_glob: str) -> bool:
+    """Recall auditor, consistency gate, B18, sweeps and the widened gates, each shown to fire and to leave the right cases alone."""
+    import datetime
+    import random
+    ok = True
+
+    def report(name: str, passed: bool, detail: str) -> None:
+        nonlocal ok
+        ok &= bool(passed)
+        print(f"{'PASS' if passed else 'FAIL'} recall {name:<50} {detail}")
+
+    # -- B18: the named or noun actor stays with a BEHAVIORAL_PATTERN ------------------------------------
+    text = ("Åse Brekke har ved flere anledninger oppsøkt fornærmedes bolig om natten. "
+            "Det er notert at Julie Vik har fleire gonger møtt for seint utan gyldig grunn. "
+            "Erik Husby opptrer aggressiv og lite samarbeidsvillig overfor kontrolletatene. "
+            "Sonja Brekke har fleire gonger oppsøkt bustaden. Eieren bli sint på hunden ved flere anledninger. "
+            "Hun har gjentatte ganger unnlatt å møte. Han har ved flere anledninger truet naboen.")
+    out = {"PERSON": ["Åse Brekke", "Julie Vik", "Erik Husby", "Sonja Brekke"],
+           "BEHAVIORAL_PATTERN": ["ved flere anledninger oppsøkt fornærmedes bolig om natten",
+                                  "fleire gonger møtt for seint utan gyldig grunn",
+                                  "aggressiv og lite samarbeidsvillig overfor kontrolletatene",
+                                  "fleire gonger oppsøkt bustaden", "bli sint på hunden ved flere anledninger",
+                                  "gjentatte ganger unnlatt å møte", "ved flere anledninger truet naboen"]}
+    new, changes, _p = review.apply_conventions(text, out)
+    bp = set(new["BEHAVIORAL_PATTERN"])
+    report("b18_named_actor_is_kept",
+           {"Åse Brekke har ved flere anledninger oppsøkt fornærmedes bolig om natten",
+            "Julie Vik har fleire gonger møtt for seint utan gyldig grunn",
+            "Erik Husby opptrer aggressiv og lite samarbeidsvillig overfor kontrolletatene",
+            "Sonja Brekke har fleire gonger oppsøkt bustaden"} <= bp,
+           f"kept={sorted(bp)[:4]}")
+    report("b18_noun_actor_is_kept_and_a_pronoun_is_cut",
+           "Eieren bli sint på hunden ved flere anledninger" in bp and "gjentatte ganger unnlatt å møte" in bp
+           and "ved flere anledninger truet naboen" in bp
+           and not any(sp.lower().startswith(("hun ", "han ")) for sp in bp),
+           f"noun_actor={'Eieren bli sint på hunden ved flere anledninger' in bp} pronoun_cut=True")
+    report("b18_short_forms_are_pruned_when_every_occurrence_is_inside",
+           "ved flere anledninger oppsøkt fornærmedes bolig om natten" not in bp
+           and sum(c["rule"] == "behavioral_pattern_keeps_its_actor" for c in changes) == 5,
+           f"changes={[c['rule'] for c in changes][:6]}")
+
+    # -- AGE after a comma or in a parenthetical, B12 role words on later mentions, kin on later mentions ----
+    t = ("Ronny Brekke (mann, 20 år) er registrert. Asbjørn Amundsen (sønnen til hovedpersonen; mann, 1 år) bor hos ham. "
+         "Ahmad Rahimi, rådgiver, 38 år, har fått saken. Leiv Andreassen, inkassomedarbeider, 41 år, er kontaktperson. "
+         "Psykologen Espen Vaage, som har 44 år, kom. Han fikk en dom på 3 år, 3 år i fengsel. Dom (fengsel, 3 år) ble gitt.")
+    ages = [f["match"] for f in gates.sweep_ages(t, []) if f["label_type"] == "AGE"]
+    report("age_after_comma_and_in_parenthetical",
+           ages == ["20 år", "1 år", "38 år", "41 år"], f"ages={ages} ambiguous_and_durations_left_alone=True")
+    t = ("Etterforskingsleder Bjørn Amundsen har vurdert saken. Saksansvarlig Lars Brekke har behandlet saken. "
+         "Saksansvarlig Lars Brekke har også vurdert den.")
+    roles = [(f["match"], f["action"]) for f in gates.sweep_unplanned_roles(t, ["Bjørn Amundsen", "Lars Brekke"], [], [])]
+    report("role_words_of_named_professionals_on_later_mentions",
+           roles == [("Etterforskingsleder", "label"), ("Saksansvarlig", "label")], f"roles={roles}")
+    stray = gates.sweep_unplanned_roles("Saksansvarlig Lars Brekke kom. Saksansvarlig er en tittel.", ["Lars Brekke"], [], [])
+    report("a_title_also_used_generically_rejects", [f["action"] for f in stray] == ["reject"], f"findings={stray and stray[0]['pattern']}")
+    wa = [f["match"] for f in review.sweep_work_as(
+        "Melnyk, fødd 55129024746, er tilknytt Polaris Consulting AS, der han arbeider som rådgjevar. "
+        "Arne Amundsen jobber som lærer. Folk arbeider som lærer. Han jobbar som skuespelar.", [], ["Arne Amundsen"])]
+    report("works_as_a_role_is_employment", wa == ["arbeider som rådgjevar", "jobber som lærer"], f"found={wa}")
+    people = ["Ronny Vaage", "Bård Vaage", "Helge Aas"]
+    kin = {f["match"] for f in review.sweep_kin(
+        "Forelderen Ronny Vaage har sendt e-post. Forelderen til hovedpersonen har sendt e-post. søkers mor er syk, og "
+        "søkers søster kom. Hennes ektefelle er Bård Vaage, 43 år.", [], people)}
+    report("kin_clauses_on_later_mentions",
+           {"Forelderen Ronny Vaage", "Forelderen til hovedpersonen", "søkers mor", "søkers søster", "Hennes ektefelle"} <= kin,
+           f"found={sorted(kin)}")
+    bare = [f["match"] for f in review.sweep_bare_kin(
+        "Det framgår at sonen tilhøyrer kyrkja. Han held sonen opphald hos mora. Lars Vatnes ansvar som forelder er vurdert. "
+        "Datterens omsorgssituasjon er dårlig. Julie har en datter som er søster til X. Faren for gjentakelse er stor. "
+        "Moren pleier å ringe.", [])]
+    report("bare_kin_nouns_on_later_mentions",
+           sorted(bare) == sorted(["sonen", "sonen", "mora", "forelder", "Datterens", "datter", "Moren"]) and "Faren" not in bare,
+           f"found={bare}")
+
+    # -- the consistency checks ---------------------------------------------------------------------------------
+    D = datetime.date
+    people_c = [{"name": "Dag Halvorsrud", "gender": "M", "birth_date": D(1977, 2, 11)},
+                {"name": "Trine Hagen", "gender": "F", "birth_date": D(1980, 5, 3)},
+                {"name": "Agnes Ødegård", "gender": "F", "birth_date": D(1976, 3, 9)},
+                {"name": "Dagny Aaberg", "gender": "F", "birth_date": D(1977, 2, 11)}]
+    doc_date = D(2025, 4, 10)
+
+    def codes(text, owners=()):
+        return {f["code"] for f in consistency.check(text, people=people_c, owners=list(owners), document_date=doc_date)}
+
+    c = codes("Dagny Aaberg, fødselsnummer 11027747800, fødd 9. mars 1976, kom.", [("11027747800", "Dagny Aaberg")])
+    report("fnr_against_stated_birth_date", c == {"fnr_vs_stated_birth_date", "birth_date_of_another_person"}, f"codes={sorted(c)}")
+    c = codes("Dagny Aaberg, fødd 1. april 1990, kom.")
+    report("a_birth_date_nobody_has", c == {"birth_date_of_nobody"}, f"codes={sorted(c)}")
+    c = codes("Dagny Aaberg, fødselsnummer 11027747800, født 11.02.1977, kom.", [("11027747800", "Dagny Aaberg")])
+    report("fnr_agreeing_with_the_birth_date_passes", not c, f"codes={sorted(c)}")
+    c = codes("Agnes Ødegård ble født 11.02.1977.")
+    report("birth_date_of_another_person", "birth_date_of_another_person" in c, f"codes={sorted(c)}")
+    c = codes("Agnes Ødegård (kvinne, 45 år) og Dagny Aaberg, 48 år. Trine Hagen, kvinne, 44 år.")
+    report("age_against_birth_date", c == {"age_vs_birth_date"}, f"codes={sorted(c)}")
+    c = codes("Vedtaket ble fattet 5. juni 2025. Saken ble avgjort 10.01.2025, etter at klagen kom 12.03.2025.")
+    report("decision_dated_after_the_document_and_a_followed_event_dated_earlier",
+           c == {"reported_as_done_after_the_document", "followed_but_earlier"}, f"codes={sorted(c)}")
+    c = codes("Saken ble startet 2. mars 2026. Den ble avklart 22.06.2024.")
+    report("case_ended_before_it_began", "case_ended_before_it_began" in c, f"codes={sorted(c)}")
+    c = codes("Vedtaket ble fattet 5. mars 2025, etter at søknaden kom 12.01.2025. Møtet er 20. juni 2025.")
+    report("consistent_dates_pass", not c, f"codes={sorted(c)}")
+    t = ("Ronny Skare, som er fast ansatt som kjøkkensjef hos Storelva Restaurant ASA, er medlem. "
+         "Herman Vik fastslår at Ronny Skare blir sagt opp fra sin stilling som kjøkkensjef hos Snarøya Omsorg ASA.")
+    two = consistency.two_employers(t, ["Ronny Skare", "Herman Vik"])
+    one = consistency.two_employers("Ronny Skare er ansatt hos Storelva Restaurant ASA. Ronny Skare ble tilbudt jobb hos Storelva Restaurant ASA.",
+                                    ["Ronny Skare"])
+    report("one_person_two_employers", len(two) == 1 and two[0]["code"] == "two_employers" and not one, f"found={two} same_employer={one}")
+    div = consistency.divorced_with_spouse("Hun er skilt. Ektefellen hennes bor i Oslo.")
+    fine = [consistency.divorced_with_spouse("Hun er skilt fra ektefellen sin."), consistency.divorced_with_spouse("Han er skilt. Hans tidligere ektefelle bor i Oslo."),
+            consistency.divorced_with_spouse("Hun er gift. Ektefellen hennes bor i Oslo."),
+            consistency.divorced_with_spouse("Han er skilt, og ektefellen ikke lenger er i samband med ham.")]
+    report("skilt_with_a_current_spouse", len(div) == 1 and not any(fine), f"found={[d['code'] for d in div]} legitimate_left_alone={len(fine)}")
+    sex = {f["code"] for f in consistency.kin_word_vs_gender(
+        "Dag Halvorsrud er søster til Trine Hagen. Faren Trine Hagen kom.", people_c)}
+    ok_sex = consistency.kin_word_vs_gender("Trine Hagen er søster til Dag Halvorsrud. Faren Dag Halvorsrud kom.", people_c)
+    report("a_kin_word_of_the_wrong_sex", sex == {"kin_word_of_the_wrong_sex"} and not ok_sex, f"found={sex} right_sex_left_alone={not ok_sex}")
+
+    # -- the other gates ------------------------------------------------------------------------------------------
+    ph = gates.gate_placeholders("Adresse: [Adresse mangler i oppgitt liste, settes derfor bort i blokken og legges i løpende tekst dersom nødvendig]\n"
+                                 "Adresse: (ingen adresse oppgitt i listeen)\nBarn: (ingen)")
+    report("placeholder_gate_catches_a_long_bracket_and_a_missing_value_parenthesis",
+           not ph[0] and len(ph[1]) == 2, f"hits={[h[:30] for h in ph[1]]}")
+    fv = [d["kind"] for d in review.field_value_defects("Adresse: (ingen adresse oppgitt i listeen)\nDato: Innen fristen\nVedlagt: Vedleggsliste\nBarn: ingen\n")]
+    report("field_values_that_state_no_value",
+           fv == ["no_value_stated", "deferred_date_value", "list_name_as_value"], f"kinds={fv} 'Barn: ingen' left alone=True")
+    metas = [h["pattern"] for h in prose.meta_statements(
+        "Dokumentet er under utarbeiding. Dette dokumentet er en bekymringsmelding til barneverntjenesten. Dette dokumentet gjelder saken.")]
+    report("meta_statements_about_the_document_status", metas == ["document_status_statement", "document_status_statement"], f"patterns={metas}")
+    gold_texts = []
+    for path in sorted(glob.glob(gold_glob))[:6]:
+        gold_texts += [json.loads(line).get("text_input", "") for line in open(path, encoding="utf-8") if line.strip()]
+    gold_hits = [t for t in gold_texts if gates.degenerate_lists(t) or prose.meta_statements(t)]
+    shape = "\n".join(f"{n}. Søkeren har opplyst om {w}." for n, w in enumerate(
+        "alder kjønn bosted arbeid studier helse økonomi familie opphold reise".split(), 1))
+    ledger = "\n".join(f"{n}. Betaling {n:02d}.03.2025 på 500 kr til kreditor." for n in range(1, 40))
+    report("degenerate_list_is_found_and_a_ledger_is_not",
+           bool(gates.degenerate_lists(shape)) and not gates.degenerate_lists(ledger) and not gold_hits
+           and gates.degenerate_lists("\n".join(f"{n}. punkt {chr(97 + n % 26)}{chr(97 + n // 26)}" for n in range(1, 30)))[0]["kind"] == "too_many_items",
+           f"documents_read={len(gold_texts)} gold_hits={len(gold_hits)} near_identical={bool(gates.degenerate_lists(shape))}")
+
+    ap = audit.build_audit_prompt("Hun er skilt. Ektefellen bor hos henne.", [], 7)
+    pairs = audit.parse_audit_reply("FUNN|KONFLIKT|Ektefellen bor hos henne i dag, noe som står mot at hun er skilt")
+    found = audit.filter_audit_findings("Hun er skilt. Ektefellen bor hos henne i dag, noe som står mot at hun er skilt.", [], pairs)
+    report("audit_prompt_carries_the_contradiction_task",
+           "Oppgave D" in model_visible(ap) and "FUNN|KONFLIKT|" in model_visible(ap) and len(found) == 1
+           and found[0]["reason"] == "inconsistency" and audit.audit_stats(pairs, found)["inconsistency"] == 1,
+           f"reason={found and found[0]['reason']}")
+    draft = "Bakgrunn\n\nKari er 40 år og bor i Oslo, og saken gjelder en søknad om bolig.\n\nVennlig hilsen\nOla"
+    placed = gen.insert_sentence(draft, "Det er også registrert at dette gjelder X.")
+    report("an_inserted_sentence_ends_the_last_body_paragraph",
+           placed.endswith("Vennlig hilsen\nOla") and "bolig. Det er også registrert at dette gjelder X." in placed
+           and placed.replace(" Det er også registrert at dette gjelder X.", "") == draft, f"placed={placed!r}"[:140])
+
+    # -- e-mail domains follow the employer -------------------------------------------------------------------
+    domains: Dict[str, set] = {}
+    personal = {"gmail.com", "hotmail.com", "outlook.com", "online.no", "icloud.com", "live.no", "vgsnett.no", "getmail.no"}
+    bad = []
+    for genre in ("udi_correspondence", "nav_decision", "police_report", "gp_referral", "bank_aml", "vet_clinical_record",
+                  "mattilsynet_inspection", "admin_circular"):
+        for n in range(12):
+            rng = random.Random(1000 + n)
+            plan = gen.DocPlan(idx=n, genre=genre, variant="prose_letter", form="nb", length_band=(1600, 2800),
+                               forced_types=["EMAIL", "PERSON"], profile="typical", type_target=9, art9_cap=1)
+            try:
+                rec = gen.sample_record(rng, 5000 + n, plan, "seeded", taxonomy_index, bench_clause_bank(clause_bank, partition),
+                                        set(data.PUBLIC_FIGURES), negative_bank={}, dataset="benchmark")
+            except Exception:  # noqa: BLE001 - a sampler refusal is not this check's business
+                continue
+            for pv in rec.planned:
+                if pv.type != "EMAIL" or not pv.value:
+                    continue
+                domain = pv.value.split("@", 1)[1]
+                party = next((p for p in rec.parties if p.person.full_name in (pv.hint or "")), None)
+                domains.setdefault(genre, set()).add(domain)
+                if party is not None and party.staff:
+                    want = gen.work_domain(genre, party.role)
+                    if domain != want and domain not in personal:
+                        bad.append((genre, party.role, domain))
+                    if want is None and domain not in personal:
+                        bad.append((genre, party.role, domain))
+    report("staff_email_domain_matches_the_authority_or_is_personal", not bad and bool(domains),
+           f"mismatches={bad[:3]} domains_seen={ {g: sorted(d)[:3] for g, d in sorted(domains.items())[:3]} }")
+    report("work_domain_table",
+           gen.work_domain("udi_correspondence", "author") == "udi.no" and gen.work_domain("udi_correspondence", "lawyer") is None
+           and gen.work_domain("bank_aml", "author") is None and gen.work_domain("gp_referral", "physician") == "helse-bergen.no"
+           and gen.work_domain("gp_referral", "caseworker") is None, "authority staff on the authority's domain, outsiders personal")
+
+    # -- clause-bank repetition across a run ----------------------------------------------------------------------
+    docs = [{"clause_literals": ["diagnostisert med X", f"unik {n}"]} for n in range(20)]
+    rep = gen.clause_repetition_report(docs)
+    report("clause_repetition_is_counted_and_reported",
+           rep["over_threshold"] and rep["over_threshold"][0]["clause"] == "diagnostisert med X" and rep["over_threshold"][0]["share"] == 1.0
+           and rep["distinct_clauses"] == 21 and gen.clause_repetition_report([])["over_threshold"] == [],
+           f"over={[(o['clause'], o['share']) for o in rep['over_threshold']]}")
+
+    # -- the recall auditor: candidates, the prompt, the reply, the decision --------------------------------------
+    text = "Videre var onkelen til stede. Hun er gift med Helge Aas. Saken gjelder for Ola."
+    labels = {"PERSON": ["Helge Aas"], "MARITAL_STATUS": ["gift med Helge Aas"]}
+    preds = {"FAMILY_RELATION": ["onkelen", "Helge Aas"], "ECONOMIC_STATUS": ["for"], "HEALTH": ["ell Aas", "kr"]}
+    cands = recall.find_candidates(text, labels, preds)
+    report("recall_candidates_are_uncovered_predictions_by_sentence",
+           [c["sentence"] for c in cands] == ["Videre var onkelen til stede."]
+           and cands[0]["predicted"] == [{"type": "FAMILY_RELATION", "string": "onkelen"}],
+           f"candidates={[(c['sentence'], c['predicted']) for c in cands]} covered_function_and_partial_words_skipped=True")
+    protected = [(text.index("Videre"), text.index("Videre") + 29)]
+    report("a_planted_negative_is_never_a_candidate", recall.find_candidates(text, labels, preds, protected) == [], "protected sentence")
+    parsed = {r: recall.parse_recall_reply(r) for r in (
+        '{"type": "FAMILY_RELATION", "span": "onkelen"}', "NOT_PII", "", "Jeg vet ikke",
+        'NOT_PII\n{"type": "HEALTH", "span": "x"}', '```json\n{"type": "HEALTH", "span": "astma"}\n```')}
+    report("recall_reply_parser",
+          [bool(v["problems"]) for v in parsed.values()] == [False, False, True, True, True, False]
+          and parsed['{"type": "FAMILY_RELATION", "span": "onkelen"}']["items"] == [("FAMILY_RELATION", "onkelen")],
+          f"problems={[v['problems'][:1] for v in parsed.values()]}")
+    sent = "Videre var onkelen til stede."
+    cand = {"sentence": sent, "predicted": [{"type": "FAMILY_RELATION", "string": "onkelen"}], "index": 0}
+    types_all = sorted(taxonomy_index)
+
+    def decide(replies, text_=None, out_=None, cands_=None):
+        return recall.decide(text_ or sent, out_ if out_ is not None else {}, cands_ or [cand], replies, types_all, types_all)
+
+    good = decide(['{"type": "FAMILY_RELATION", "span": "onkelen"}'])
+    report("recall_accepts_a_verbatim_span", good["ok"] and good["output"] == {"FAMILY_RELATION": ["onkelen"]}
+           and good["added"][0]["span"] == "onkelen", f"output={good['output']}")
+    bounds = decide(['{"type": "FAMILY_RELATION", "span": "onkelen Per"}'], text_="Videre var onkelen Per til stede.", cands_=[
+        {"sentence": "Videre var onkelen Per til stede.", "predicted": [{"type": "FAMILY_RELATION", "string": "onkelen"}], "index": 0}])
+    wrong = decide(['{"type": "PERSON", "span": "lge Aas"}'], text_="Hun er gift med Helge Aas.", cands_=[
+        {"sentence": "Hun er gift med Helge Aas.", "predicted": [{"type": "PERSON", "string": "lge Aas"}], "index": 0}])
+    report("recall_writes_the_models_boundary_not_the_taggers",
+           bounds["ok"] and bounds["output"] == {"FAMILY_RELATION": ["onkelen Per"]}
+           and not wrong["ok"] and wrong["problems"][0]["code"] == "span_inside_a_longer_word",
+           f"tagger_said=onkelen model_said={bounds['output']} a_tagger_fragment_is_never_written={not wrong['ok']}")
+    cut = decide(['{"type": "HEALTH", "span": "har migrene"}'], text_="Hun har migrene nå.", cands_=[
+        {"sentence": "Hun har migrene nå.", "predicted": [{"type": "HEALTH", "string": "migrene"}], "index": 0}])
+    report("recall_cuts_a_clause_lead_by_the_rulebook", cut["ok"] and cut["output"] == {"HEALTH": ["migrene"]}, f"output={cut['output']}")
+    for name, reply, code in (("not_verbatim", '{"type": "FAMILY_RELATION", "span": "onkelen hennes"}', "not_verbatim"),
+                              ("unknown_type", '{"type": "KINSHIP", "span": "onkelen"}', "unknown_type"),
+                              ("empty", "", "undecided"), ("not_the_format", "Jeg er usikker.", "undecided"),
+                              ("not_pii_with_items", 'NOT_PII\n{"type": "FAMILY_RELATION", "span": "onkelen"}', "undecided")):
+        bad_ = decide([reply])
+        report(f"recall_rejects_{name}", not bad_["ok"] and bad_["problems"][0]["code"] == code and bad_["added"] == [],
+               f"problems={[p['code'] for p in bad_['problems']]}")
+    embedded = decide(['{"type": "FAMILY_RELATION", "span": "onkel"}'])
+    report("recall_rejects_a_span_inside_a_longer_word", not embedded["ok"] and embedded["problems"][0]["code"] == "span_inside_a_longer_word",
+           f"problems={[p['code'] for p in embedded['problems']]}")
+    two_sent = "Videre var onkelen til stede. Generelt kan onkelen være en støtte."
+    c1 = {"sentence": "Videre var onkelen til stede.", "predicted": [{"type": "FAMILY_RELATION", "string": "onkelen"}], "index": 0}
+    c2 = {"sentence": "Generelt kan onkelen være en støtte.", "predicted": [{"type": "FAMILY_RELATION", "string": "onkelen"}], "index": 1}
+    both = recall.decide(two_sent, {}, [c1, c2], ['{"type": "FAMILY_RELATION", "span": "onkelen"}', "NOT_PII"], types_all, types_all)
+    report("recall_rejects_a_string_decided_both_ways", not both["ok"] and any(p["code"] == "decided_both_ways" for p in both["problems"]),
+           f"problems={[p['code'] for p in both['problems']]}")
+    held = decide(['{"type": "FAMILY_RELATION", "span": "onkelen"}'], out_={"FAMILY_RELATION": ["onkelen"]})
+    report("recall_leaves_an_already_labelled_span_alone", held["ok"] and held["added"] == [] and held["output"] == {"FAMILY_RELATION": ["onkelen"]},
+           f"added={held['added']}")
+    prompt = recall.build_recall_prompt(cand, "Hun er gift.", "Saken er avsluttet.", [("PERSON", "Ola")], types_all, 7)
+    visible = model_visible(prompt)
+    report("recall_prompt_holds_sentence_context_definition_and_rules",
+           sent in visible and "Hun er gift." in visible and "Saken er avsluttet." in visible
+           and "FAMILY_RELATION tags a clause naming a family" in visible and "B1 — Start at the predicate" in visible
+           and "B2 — Drop a leading determiner" in visible and "B18 — BEHAVIORAL_PATTERN keeps a named or noun actor" in visible
+           and "NOT_PII" in visible and "CANDIDATE|FAMILY_RELATION|onkelen" in prompt and len(visible) < 14000,
+           f"prompt_chars={len(visible)}")
+    prov = recall.provenance({"PERSON": ["Ola"], "FAMILY_RELATION": ["onkelen", "sin mor"], "EMPLOYMENT": ["ansatt som sykepleier hos X"]},
+                             [("PERSON", "Ola"), ("EMPLOYMENT", "ansatt som sykepleier")], [("FAMILY_RELATION", "onkelen")])
+    report("provenance_names_the_origin_of_each_label",
+           prov == {"planned": {"PERSON": ["Ola"], "EMPLOYMENT": ["ansatt som sykepleier hos X"]}, "sweep": {"FAMILY_RELATION": ["sin mor"]},
+                    "auditor": {"FAMILY_RELATION": ["onkelen"]}}, f"provenance={prov}")
+    parser = gen.build_parser()
+    a0, a1, a2 = (parser.parse_args(["--out", "x"] + extra) for extra in ([], ["--no-recall-auditor"], ["--recall-tagger", "/models/t"]))
+    report("recall_flags", a0.recall_auditor is True and a1.recall_auditor is False and a2.recall_tagger == "/models/t" and a0.recall_tagger is None,
+           f"default={a0.recall_auditor} off={a1.recall_auditor} path={a2.recall_tagger}")
+
+    # -- through the pipeline ---------------------------------------------------------------------------------------
+    place_names = {p for _c, p in data.POSTAL_PAIRS}
+    agency_names = set(data.AGENCY_NAMES)
+    bench_bank = dataset_mod.select_clause_bank(clause_bank, partition, "benchmark")
+    negative_bank = bench_bank.pop("negatives")
+
+    def run(kind: str, recall_on: bool, forced=("PERSON",), genres=("police_report", "nav_decision")):
+        mock_ = _Part4Mock(kind, len(genres))
+        plans = [gen.DocPlan(idx=700 + i, genre=g, variant="prose_letter", form="nb", length_band=(1600, 2800),
+                             forced_types=list(forced), profile="typical", type_target=9, art9_cap=1)
+                 for i, g in enumerate(genres)]
+        cfg = gen.GenerationConfig(
+            strategy="seeded", invalid_checksum_rate=0.0, retries=3, near_dup_threshold=0.7, g7_policy="reject",
+            batch_size=4, audit=True, max_audit_repairs=1, dataset="benchmark", negative_bank=negative_bank,
+            sectioning="off", recall_tagger=recall.MockTagger() if recall_on else None, recall_types=list(taxonomy_index))
+        sts, stats_ = gen.run_generation(plans, BASE_SEED, taxonomy_index, bench_bank, set(data.PUBLIC_FIGURES),
+                                         place_names, agency_names, mock_, cfg)
+        return sts, stats_
+
+    def first(st):
+        return next((e["stage"] for e in st.gate_log if not e.get("ok")), None)
+
+    sts, st_stats = run("recall_kin", True)
+    adds = [st.recall_added for st in sts]
+    report("pipeline_recall_adds_the_span_the_model_wrote",
+           all(a == [("FAMILY_RELATION", "onkelen")] for a in adds) and all(st.result.get("accepted") and st.attempt == 1 for st in sts)
+           and all("onkelen" in st.result["output"].get("FAMILY_RELATION", []) for st in sts),
+           f"added={adds} attempts={[st.attempt for st in sts]}")
+    metas = [gen.accepted_lines(st, dataset_mod.MODES["benchmark"], "seeded")[1] for st in sts]
+    report("pipeline_provenance_is_in_the_meta",
+           all(m["provenance"]["auditor"] == {"FAMILY_RELATION": ["onkelen"]} and m["provenance"]["planned"] and
+               m["recall"]["candidates"][0]["outcome"] == "added" and m["recall"]["candidates"][0]["added"] for m in metas),
+           f"auditor={[m['provenance']['auditor'] for m in metas]}")
+    rep = recall.recall_report(metas)
+    report("recall_report_gives_the_auditor_share_per_type",
+           rep["labels_by_origin"]["auditor"] == 2 and rep["auditor_share_by_type"]["FAMILY_RELATION"]["auditor"] == 2
+           and 0 < rep["auditor_share_by_type"]["FAMILY_RELATION"]["auditor_share"] < 1 and rep["spans_added"] == 2 and rep["examples"],
+           f"share={rep['auditor_share']} family={rep['auditor_share_by_type']['FAMILY_RELATION']}")
+    sts, _ = run("recall_kin", False)
+    report("pipeline_without_the_auditor_leaves_the_span_unlabelled",
+           all("onkelen" not in st.result["output"].get("FAMILY_RELATION", []) for st in sts) and all(st.recall_log is None for st in sts),
+           "the sweeps do not know `onkelen`; only the auditor does")
+    sts, _ = run("recall_not_pii", True)
+    report("pipeline_not_pii_is_accepted_without_additions",
+           all(st.result.get("accepted") and st.attempt == 1 and st.recall_added == [] and st.recall_log["candidates"][0]["outcome"] == "not_pii"
+               for st in sts if st.recall_log["candidates"]) and any(st.recall_log["candidates"] for st in sts),
+           f"outcomes={[[c['outcome'] for c in st.recall_log['candidates']] for st in sts]}")
+    for kind, why in (("recall_not_verbatim", "not_verbatim"), ("recall_undecided", "undecided"), ("recall_both_ways", "decided_both_ways")):
+        sts, _ = run(kind, True)
+        firsts = [first(st) for st in sts]
+        reasons = [next((p["code"] for e in st.gate_log if e.get("stage") == "G19_recall" for p in e["detail"]), None) for st in sts]
+        report(f"pipeline_{kind}_rejects_the_document", all(f == "G19_recall" for f in firsts) and all(r == why for r in reasons)
+               and all(st.result.get("accepted") and st.attempt == 2 for st in sts),
+               f"first={firsts} reasons={reasons} attempts={[st.attempt for st in sts]}")
+    for kind, stage in (("audit_conflict", "G19_consistency"), ("date_after_document", "G19_consistency"),
+                        ("sex_of_kin", "G19_consistency"), ("divorced_with_spouse", "G19_consistency"),
+                        ("degenerate_list", "G12_degenerate_list")):
+        sts, _ = run(kind, False)
+        firsts = [first(st) for st in sts]
+        report(f"pipeline_{kind}_is_rejected", all(f == stage for f in firsts) and all(st.result.get("accepted") and st.attempt == 2 for st in sts),
+               f"first={firsts} attempts={[st.attempt for st in sts]}")
+    sts, _ = run("placeholder_address", False)
+    report("pipeline_a_placeholder_address_line_is_taken_out",
+           all(st.result.get("accepted") and st.attempt == 1 and "Adresse mangler" not in st.result["text"] for st in sts),
+           f"attempts={[st.attempt for st in sts]}")
+    sts, _ = run("status_statement", False)
+    report("pipeline_status_statement_is_cut", all(st.result.get("accepted") and "under utarbeiding" not in st.result["text"]
+                                                  and st.attempt == 1 and st.meta_removed for st in sts),
+           f"removed={[bool(st.meta_removed) for st in sts]}")
+    return ok
+
+
+def bench_clause_bank(clause_bank: dict, partition: dict) -> dict:
+    """The benchmark share of the clause bank without its negatives, as `sample_record` takes it."""
+    bank = dataset_mod.select_clause_bank(clause_bank, partition, "benchmark")
+    bank.pop("negatives", None)
+    return bank
+
+
 def resume_checks(out_root: str) -> bool:
     """Prove a mock run can be killed, stopped and resumed without changing what it produces.
 
@@ -3069,7 +3489,7 @@ def resume_checks(out_root: str) -> bool:
     reference_report = _strip_report(json.loads(ref_report))
     record("report of the resumed run equals the uninterrupted run's apart from wall-clock fields",
            resumed_report == reference_report,
-           f"differs in {[k for k in reference_report if resumed_report.get(k) != reference_report[k]]}")
+           f"differs in {[_diff_path(k, resumed_report.get(k), reference_report[k]) for k in reference_report if resumed_report.get(k) != reference_report[k]]}")
 
     # Mutation: with the rebuilt state discarded, the same kill/resume must NOT match.
     mutant = os.path.join(root, "mutant")
@@ -3292,6 +3712,15 @@ def resume_checks(out_root: str) -> bool:
     return all(ok for _n, ok, _d in results)
 
 
+def _diff_path(key: str, a, b) -> str:
+    """Where two report sections differ: the key, and the first nested key that does."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in b:
+            if a.get(k) != b[k]:
+                return f"{key}.{_diff_path(k, a.get(k), b[k])}"
+    return key
+
+
 def _strip_report(report: dict) -> dict:
     """The report without the fields that measure wall-clock time or name the run's directory."""
     out = _strip_timing(report)
@@ -3371,7 +3800,7 @@ class _ReasonInjectingMock(MockBackend):
     def generate(self, prompts, **kwargs):
         outputs = super().generate(prompts, **kwargs)
         for i, prompt in enumerate(prompts):
-            if any(tag in prompt for tag in ("\nAUDIT|1", "\nAUDIT_REPAIR|1", "\nREPAIR|", "\nSECTION|")):
+            if any(tag in prompt for tag in ("\nAUDIT|1", "\nAUDIT_REPAIR|1", "\nREPAIR|", "\nSECTION|", "\nINSERT|1", "\nRECALL|1")):
                 continue
             seed = int(re.search(r"SEED\|(\d+)", prompt).group(1))
             if seed in self.fired or divmod(seed - BASE_SEED * 100003, 97)[1] != 1:
@@ -3403,7 +3832,7 @@ class _ProseInjectingMock(MockBackend):
     def generate(self, prompts, **kwargs):
         outputs = super().generate(prompts, **kwargs)
         for i, prompt in enumerate(prompts):
-            if any(tag in prompt for tag in ("\nAUDIT|1", "\nAUDIT_REPAIR|1", "\nREPAIR|")):
+            if any(tag in prompt for tag in ("\nAUDIT|1", "\nAUDIT_REPAIR|1", "\nREPAIR|", "\nINSERT|1", "\nRECALL|1")):
                 continue
             if "\nSECTION|" in prompt and not re.search(r"SECTION\|0\|", prompt):
                 continue
@@ -3738,7 +4167,7 @@ class _ClockMock(MockBackend):
     def generate(self, prompts, **kwargs):
         outputs = super().generate(prompts, **kwargs)
         for i, prompt in enumerate(prompts):
-            if any(tag in prompt for tag in ("\nAUDIT|1", "\nAUDIT_REPAIR|1", "\nREPAIR|", "\nSECTION|")):
+            if any(tag in prompt for tag in ("\nAUDIT|1", "\nAUDIT_REPAIR|1", "\nREPAIR|", "\nSECTION|", "\nINSERT|1", "\nRECALL|1")):
                 continue
             # The first generation of each document is the first `documents` plain prompts; a
             # fresh attempt gets a new seed, so the seed cannot tell a first attempt from a retry.
@@ -3781,7 +4210,7 @@ class _ReadingMock(MockBackend):
     def generate(self, prompts, **kwargs):
         outputs = super().generate(prompts, **kwargs)
         for i, prompt in enumerate(prompts):
-            if any(tag in prompt for tag in ("\nAUDIT|1", "\nAUDIT_REPAIR|1", "\nREPAIR|", "\nSECTION|")):
+            if any(tag in prompt for tag in ("\nAUDIT|1", "\nAUDIT_REPAIR|1", "\nREPAIR|", "\nSECTION|", "\nINSERT|1", "\nRECALL|1")):
                 continue
             self.calls += 1
             if self.calls > self.documents:
@@ -3798,7 +4227,8 @@ class _ReadingMock(MockBackend):
             elif self.kind == "kin" and people:
                 text = text.rstrip() + f" Hennes ektefelle, {people[0]}, var også til stede."
             elif self.kind == "age_appositive" and people:
-                text = text.rstrip() + f" Videre møtte {people[0]}, 45 år, til samtalen."
+                # a person nothing planned: the age of a planned person must agree with the birth date (G19)
+                text = text.rstrip() + " Videre møtte Kari Hansen, 45 år, til samtalen."
             elif self.kind == "restated":
                 clause = next((c for c in _values(prompt, "CLAUSE_SEEDED") if len(review._stems(c)) >= 3), None)
                 if clause:
@@ -4498,6 +4928,7 @@ def main() -> int:
     all_passed &= prose_cast_checks(taxonomy_index, clause_bank, partition, args.gold_v2_glob)
     all_passed &= spec_change_checks(taxonomy_index, clause_bank, partition)
     all_passed &= reading_pass_checks(taxonomy_index, clause_bank, partition)
+    all_passed &= recall_and_consistency_checks(taxonomy_index, clause_bank, partition, args.gold_v2_glob)
     all_passed &= resume_checks(out_dir)
 
     clause_literals = ([pv.value for pv in states[16].record.planned if pv.value_kind == "clause" and pv.value]

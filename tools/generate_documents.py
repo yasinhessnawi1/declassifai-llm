@@ -192,12 +192,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import gendoc_audit as audit
 import gendoc_coherence as coherence
+import gendoc_consistency as consistency
 import gendoc_data as data
 import gendoc_dataset as dataset_mod
 import gendoc_gates as gates
 import gendoc_genres as genres_mod
 import gendoc_identifiers as ident
 import gendoc_prose as prose
+import gendoc_recall as recall
 import gendoc_review as review
 import gendoc_sections as sections_mod
 import gendoc_store as store_mod
@@ -505,9 +507,43 @@ _VALUE_KIND_TYPES = {
     "ANIMAL_INFO", "FIREARMS_LICENSE", "VESSEL_REGISTRATION",
 }
 
+# The e-mail domain of a professional acting in a document is the domain of the authority the document
+# comes from: a caseworker in a UDI letter is at udi.no, never at mattilsynet.no. Where the genre names no
+# authority (a bank, an employer, a clinic with no hospital) a professional gets a personal address.
+_GENRE_AUTHORITY_DOMAIN = {
+    "nav_decision": "nav.no", "sickness_followup": "nav.no", "debt_counselling": "nav.no",
+    "police_report": "politiet.no", "restraining_order": "politiet.no", "prosecution_decision": "politiet.no",
+    "digital_forensics_report": "politiet.no", "court_judgment": "domstol.no", "tax_assessment": "skatteetaten.no",
+    "udi_decision": "udi.no", "udi_correspondence": "udi.no", "mattilsynet_inspection": "mattilsynet.no",
+    "forsvaret_clearance": "forsvaret.no", "admission_decision": "ntnu.no",
+    "housing_application": "oslo.kommune.no", "barnevern_concern": "bergen.kommune.no",
+    "barnevern_care_plan": "bergen.kommune.no", "ppt_assessment": "trondheim.kommune.no",
+    "school_incident": "trondheim.kommune.no",
+    "gp_referral": "helse-bergen.no", "hospital_discharge": "ous-hf.no", "psychologist_note": "helse-bergen.no",
+    "occupational_health": "helse-bergen.no",
+}
+# Roles whose employer is the authority of the document (they work for it) or the health service (a clinician
+# in a health document); every other professional is external and writes from a personal address.
+_AUTHORITY_ROLES = {"author", "caseworker", "officer", "teacher"}
+_CLINICAL_ROLES = {"physician", "psychologist"}
+_HEALTH_GENRES = {"gp_referral", "hospital_discharge", "psychologist_note", "occupational_health"}
+
+
+def work_domain(genre: str, role: Optional[str]) -> Optional[str]:
+    """The e-mail domain of a professional with this role in a document of this genre; None: a personal address."""
+    domain = _GENRE_AUTHORITY_DOMAIN.get(genre)
+    if domain is None:
+        return None
+    if genre in _HEALTH_GENRES:
+        return domain if role in _CLINICAL_ROLES | {"author"} else None
+    if role in _AUTHORITY_ROLES:
+        return domain
+    return None
+
+
 def _generate_value_kind(
     etype: str, rng: random.Random, person: Person, invalid_rate: float,
-    staff: bool = False, today: date = REFERENCE_DATE,
+    staff: bool = False, today: date = REFERENCE_DATE, domain: Optional[str] = None,
 ) -> Tuple[str, Optional[bool]]:
     """Generate a Tier A / Tier B "value" kind value.
 
@@ -518,8 +554,9 @@ def _generate_value_kind(
             name or a birth date.
         invalid_rate: Probability of deliberately breaking a real checksum.
         staff: Whether the person is a professional acting in the document (a
-            doctor, a caseworker), whose email sits on an institutional domain
-            rather than a consumer one.
+            doctor, a caseworker); with `domain` their address sits on their
+            employer's domain, without one it is a personal address.
+        domain: The employer's e-mail domain (`work_domain`), or None.
         today: The document's date (`Record.today`): the day AGE is computed on, the
             latest year a case number may carry, and the day a stray DATE_TIME lies before.
 
@@ -563,7 +600,12 @@ def _generate_value_kind(
         return ident.phone_number(rng, mobile=False), None
     if etype == "EMAIL":
         if staff:
-            return ident.work_email_address(rng, first, last), None
+            # The draws are those of an institutional address whatever the outcome, so the rest of the
+            # record does not depend on whether the genre names an authority.
+            institutional = ident.work_email_address(rng, first, last)
+            if domain:
+                return f"{institutional.split('@')[0]}@{domain}", None
+            return ident.email_address(random.Random(zlib.crc32(institutional.encode())), first, last), None
         return ident.email_address(rng, first, last), None
     if etype == "URL":
         return ident.personal_url(rng, first, last), None
@@ -1899,7 +1941,8 @@ def sample_record(
             else:
                 try:
                     value, checksum_valid = _generate_value_kind(
-                        etype, rng, party.person, invalid_rate=0.0, staff=party.staff, today=today)
+                        etype, rng, party.person, invalid_rate=0.0, staff=party.staff, today=today,
+                        domain=work_domain(plan.genre, party.role))
                 except KeyError:
                     continue
             planned_types.add(etype)
@@ -2515,6 +2558,66 @@ def build_repair_prompt(record: Record, draft: str, missing: List[str]) -> str:
     return prompt + "\n" + MANIFEST_SENTINEL + "\n" + "\n".join(manifest)
 
 
+def build_insert_prompt(record: Record, draft: str, value: str) -> str:
+    """Ask for one new sentence that holds the single missing value, to be placed in the draft as it stands.
+
+    A section that lost one planned value used to be written out again whole (`build_repair_prompt`), and
+    the rewrite sometimes dropped the value again or changed another one: of the 731 section G2 failures
+    in the first benchmark run, 267 were a second try at the same repair. Here the draft is kept
+    byte for byte; the model writes only the sentence, `insert_sentence` places it, and the section goes
+    through every gate again.
+
+    Args:
+        record: The record the section belongs to.
+        draft: The section as it stands (shown, not rewritten).
+        value: The planned string that is missing; it must stand in the new sentence character for character.
+
+    Returns:
+        The prompt, with a mock manifest after `MANIFEST_SENTINEL`.
+    """
+    form_name = "bokmål" if record.form == "nb" else "nynorsk"
+    pv = next((p for p in record.planned if p.value == value), None)
+    negative = value in {neg.text for neg in record.planted_negatives}
+    if negative:
+        what = "en nøytral formulering som skal stå ordrett som en egen setning"
+    elif pv is not None and pv.anchor:
+        what = f"rolleordet til {pv.anchor}, rett foran eller rett etter navnet (for eksempel «{value} {pv.anchor}»)"
+    elif pv is not None and pv.value_kind == "value":
+        what = pv.field_label + (f" ({pv.hint})" if pv.hint else "")
+    else:
+        what = "en opplysning om hovedpersonen, i en hel setning"
+    prompt = (
+        f"Nedenfor er en del av et dokument på {form_name}. Det mangler én ting som må stå ORDRETT, tegn for tegn: "
+        f"{what}: «{value}»\n\n{DRAFT_OPEN}\n{draft}\n{DRAFT_CLOSE}\n\n"
+        "Oppgave: Skriv EN ny setning (høyst 30 ord) som passer inn i teksten over og som inneholder "
+        f"«{value}» ordrett. Ikke gjenta noe som står i teksten, ikke skriv nye navn, datoer eller tall, og "
+        "ikke legg til noe annet om personen. Svar bare med setningen."
+    )
+    manifest = [f"SEED|{record.doc_seed}", "INSERT|1", f"MISSING|{value}"]
+    if pv is not None and pv.anchor:
+        manifest.append(f"ROLE|{value}|{pv.anchor}")
+    return prompt + "\n" + MANIFEST_SENTINEL + "\n" + "\n".join(manifest)
+
+
+def insert_sentence(draft: str, sentence: str) -> str:
+    """Place a new sentence in a section draft: at the end of its last body paragraph.
+
+    A body paragraph is a block of at least 40 characters that is not a field line or a table row, so a
+    closing greeting or a signature stays last. The draft is otherwise untouched.
+    """
+    sentence = sentence.strip().strip("«»\"").splitlines()[0].strip() if sentence.strip() else ""
+    if not sentence:
+        return draft
+    blocks = re.split(r"(\n\s*\n)", draft)
+    for i in range(len(blocks) - 1, -1, -1):
+        block = blocks[i]
+        if i % 2 == 0 and len(block.strip()) >= 40 and not gates.is_field_line(block.strip().split("\n")[0]) \
+                and not gates.is_table_line(block.strip().split("\n")[0]):
+            blocks[i] = block.rstrip() + " " + sentence
+            return "".join(blocks)
+    return draft.rstrip() + "\n\n" + sentence
+
+
 _CONTINUATION_DESC = ("løpende tekst i hele setninger, som fortsettelsen av et dokument der de "
                       "tidligere delene allerede er skrevet")
 
@@ -2831,6 +2934,11 @@ class GenerationConfig:
     coherence_log: List[dict] = field(default_factory=list)  # one CoherenceReport.as_dict() per record that went on
     coherence_rejected: int = 0  # records `check_record_coherence` refused before any model call
     max_coherence_redraws: int = 5  # fresh samples tried for one attempt before giving up
+    recall_tagger: Optional[object] = None  # a `gendoc_recall` tagger (RecallTagger / MockTagger); None: no recall auditor
+    recall_max_new_tokens: int = 320
+    insert_repair: bool = True  # a section missing exactly one value gets that value inserted in a sentence of its own
+    insert_max_new_tokens: int = 110
+    recall_types: List[str] = field(default_factory=list)  # the type names `validate_labels` allows
 
 
 @dataclass
@@ -2886,6 +2994,11 @@ class DocState:
     section_calls: int = 0
     coherence_log: List[dict] = field(default_factory=list)  # this document's share of `config.coherence_log`
     coherence_rejected: int = 0  # this document's share of `config.coherence_rejected`
+    recall: Optional[dict] = None  # the recall auditor's candidates and replies for the current attempt
+    recall_log: Optional[dict] = None  # what the recall auditor found and decided (kept for the metadata)
+    recall_tagger_seconds: float = 0.0
+    recall_llm_seconds: float = 0.0
+    recall_added: List[Tuple[str, str]] = field(default_factory=list)  # `(type, span)` the auditor labelled
 
 
 def _doc_seed(base_seed: int, idx: int, attempt: int) -> int:
@@ -2920,6 +3033,9 @@ def new_attempt_record(state: DocState, base_seed: int, taxonomy_index: Dict[str
     state.audit_repairs = 0
     state.nynorsk_repairs = 0
     state.nynorsk = None
+    state.recall = None
+    state.recall_log = None
+    state.recall_added = []
     state.meta_removed = {}
     state.section_plan = None
     state.queued = set()
@@ -3279,6 +3395,20 @@ def evaluate_candidate(
     if not g6_ok:
         return fail("G6_near_duplicate", g6_sim)
 
+    # G19: a document that contradicts itself (a fødselsnummer against the stated birth date, a man who is a
+    # `søster`, `skilt` with a current `ektefelle`, a decision dated after the document, two employers).
+    parties_for_check = [{"name": p.person.full_name, "gender": p.person.gender, "birth_date": p.person.birth_date}
+                         for p in record.parties]
+    fnr_owners = [(pv.value, p.person.full_name) for pv in record.planned if pv.type == "NATIONAL_ID" and pv.value
+                  for p in record.parties if pv.hint and p.person.full_name in pv.hint]
+    conflicts = consistency.check(clean_text, people=parties_for_check, owners=fnr_owners,
+                                  document_date=record.today)
+    if conflicts:
+        return fail("G19_consistency", conflicts)
+    repeated_lists = gates.degenerate_lists(clean_text)
+    if repeated_lists:
+        return fail("G12_degenerate_list", repeated_lists)
+
     output = build_output(record, clean_text, marked_spans)
 
     # docs/ANNOTATION_SPEC.md wants the full clause, and the model finishes a
@@ -3529,6 +3659,10 @@ def evaluate_section(
         return fail("G12_repetition", {"repeat_8gram_share": repetition,
                                        "threshold": config.repetition_threshold})
 
+    repeated_lists = gates.degenerate_lists(clean)
+    if repeated_lists:
+        return fail("G12_degenerate_list", repeated_lists)
+
     planned = [record.planned[i] for i in section.items]
     negatives = [record.planted_negatives[i] for i in section.negatives]
     literals = [pv.value for pv in planned
@@ -3769,7 +3903,62 @@ def run_generation(
         if config.audit:
             queue.appendleft((st, "audit", None))
         else:
+            _after_audit(st)
+
+    def _after_audit(st: DocState) -> None:
+        """The audit is clean: run the recall auditor if there is one, else the document is done.
+
+        The tagger reads the accepted text on the CPU, here and now; every sentence holding a prediction
+        that no label covers becomes a `recall` job for the model. The document is finalised when
+        `_decide_recall` has every reply.
+        """
+        if config.recall_tagger is None:
             _finalize(st)
+            return
+        text, output = st.result["text"], st.result["output"]
+        started = time.time()
+        predictions = config.recall_tagger.predict(text)
+        st.recall_tagger_seconds += time.time() - started
+        protected = [iv for neg in st.record.planted_negatives for iv in review.occurrences(text, neg.found)]
+        cands = recall.find_candidates(text, output, predictions, protected)
+        stats["recall_tagger_docs"] += 1
+        stats["recall_candidate_sentences"] += len(cands)
+        st.recall = {"candidates": cands, "replies": {}, "protected": protected,
+                     "predicted": sum(len(v) for v in predictions.values())}
+        if not cands:
+            _decide_recall(st)
+            return
+        for i in range(len(cands)):
+            queue.appendleft((st, "recall", i))
+
+    def _decide_recall(st: DocState) -> None:
+        """Every reply is in (or there were no candidates): accept the additions or reject the document (G19_recall)."""
+        info = st.recall
+        cands = info["candidates"]
+        replies = [info["replies"].get(i, "") for i in range(len(cands))]
+        text = st.result["text"]
+        verdict = recall.decide(text, st.result["output"], cands, replies, sorted(taxonomy_index),
+                                config.recall_types or sorted(taxonomy_index), info["protected"])
+        st.recall_log = {"candidates": [
+            {"sentence": d["sentence"], "predicted": d["predicted"], "outcome": d["outcome"], "added": d["added"],
+             "reply": d["reply"]} for d in verdict["decisions"]],
+            "tagger_predictions": info["predicted"], "tagger_seconds": round(st.recall_tagger_seconds, 2),
+            "llm_seconds": round(st.recall_llm_seconds, 2), "problems": verdict["problems"]}
+        st.recall = None
+        if not verdict["ok"]:
+            stats["recall_rejections"] += 1
+            st.gate_log.append({"attempt": st.attempt, "repair": st.repairs, "stage": "G19_recall", "ok": False,
+                                "detail": verdict["problems"]})
+            _retry_or_give_up(st, "G19_recall")
+            return
+        stats["recall_spans_added"] += len(verdict["added"])
+        if verdict["added"]:
+            stats["recall_docs_with_additions"] += 1
+            st.result["output"] = verdict["output"]
+            st.recall_added = [(a["type"], a["span"]) for a in verdict["added"]]
+            st.gate_log.append({"attempt": st.attempt, "repair": st.repairs, "stage": "recall_added", "ok": True,
+                                "detail": [{"type": a["type"], "span": a["span"]} for a in verdict["added"]]})
+        _finalize(st)
 
     def _retry_or_give_up(st: DocState, reason: str) -> None:
         if st.attempt < config.retries:
@@ -3896,6 +4085,11 @@ def run_generation(
                 sec = st.section_plan.sections[k]
                 prompts.append(build_repair_prompt(st.record, sec.draft, missing))
                 budgets.append(_token_budget(config, max(sec.chars[1], len(sec.draft))))
+            elif kind == "section_insert":
+                k, missing = payload
+                sec = st.section_plan.sections[k]
+                prompts.append(build_insert_prompt(st.record, sec.draft, missing[0]))
+                budgets.append(config.insert_max_new_tokens)
             elif kind == "section_audit_repair":
                 k, findings, _attempt = payload
                 sec = st.section_plan.sections[k]
@@ -3909,6 +4103,15 @@ def run_generation(
                              if pv.value_kind == "clause" and pv.value],
                     negatives=[(neg.type, neg.found) for neg in st.record.planted_negatives]))
                 budgets.append(config.audit_max_new_tokens)
+            elif kind == "recall":
+                cand = st.recall["candidates"][payload]
+                text = st.result["text"]
+                spans = recall.sentences(text)
+                before, after = recall.context_of(text, spans, cand["index"])
+                here = [(t, sp) for t, sps in st.result["output"].items() for sp in sps if sp in cand["sentence"]]
+                prompts.append(recall.build_recall_prompt(cand, before, after, here, sorted(taxonomy_index),
+                                                          st.record.doc_seed))
+                budgets.append(config.recall_max_new_tokens)
             else:
                 keep = [pv.value for pv in st.record.planned if pv.value] + _exempt_spans(st)
                 prompts.append(audit.build_audit_repair_prompt(
@@ -3926,8 +4129,8 @@ def run_generation(
         temperature = {
             "fresh": config.temperature, "repair": config.repair_temperature,
             "section": config.temperature, "section_repair": config.repair_temperature,
-            "section_audit_repair": config.repair_temperature,
-            "audit": 0.0, "audit_repair": config.repair_temperature,
+            "section_insert": config.repair_temperature, "section_audit_repair": config.repair_temperature,
+            "audit": 0.0, "audit_repair": config.repair_temperature, "recall": 0.0,
         }[kind]
         if before_generate is not None:
             before_generate(kind, len(jobs))
@@ -3948,6 +4151,15 @@ def run_generation(
             if kind == "section_audit_repair" and (
                     payload[2] != st.attempt or (st.result is not None and not st.result.get("accepted"))):
                 continue  # the document was given a new record, or given up, since this job was queued
+            if kind == "recall":
+                if st.recall is None or st.result is None or not st.result.get("accepted"):
+                    continue  # the document was given a new record, or given up, since this job was queued
+                st.recall_llm_seconds += share
+                st.recall["replies"][payload] = text if finished else ""
+                stats["recall_replies"] += 1
+                if len(st.recall["replies"]) == len(st.recall["candidates"]):
+                    _decide_recall(st)
+                continue
             if kind == "audit":
                 st.audit_seconds += share
                 st.audit_calls += 1
@@ -3971,8 +4183,18 @@ def run_generation(
                 })
                 stats["audit_raw_quotes"] += len(pairs)
                 stats["audit_kept_findings"] += len(findings)
+                conflicts = [f for f in findings if f["reason"] == "inconsistency"]
+                if conflicts:
+                    # A contradiction inside the document cannot be repaired: nothing says which of the two
+                    # sentences is the true one. The document is written again (G19_consistency).
+                    stats["audit_inconsistency_rejections"] += 1
+                    st.gate_log.append({"attempt": st.attempt, "repair": st.repairs, "stage": "G19_consistency",
+                                        "ok": False, "detail": [{"quote": f["quote"], "source": "audit"}
+                                                                for f in conflicts]})
+                    _retry_or_give_up(st, "G19_consistency")
+                    continue
                 if not findings:
-                    _finalize(st)
+                    _after_audit(st)
                     continue
                 stats["audit_docs_with_findings"] += 1
                 if st.audit_repairs < config.max_audit_repairs:
@@ -3987,15 +4209,21 @@ def run_generation(
             st.gen_seconds += share
             st.generate_calls += 1
 
-            if kind in ("section", "section_repair", "section_audit_repair"):
+            if kind in ("section", "section_repair", "section_insert", "section_audit_repair"):
                 k = payload if kind == "section" else payload[0]
                 sec = st.section_plan.sections[k]
                 st.section_calls += 1
+                if kind == "section_insert":
+                    # the model wrote one sentence; the section is its draft with that sentence placed in it
+                    text = insert_sentence(sec.draft, text) if finished else sec.draft
+                    finished = True
                 outcome, missing = evaluate_section(
                     st, k, text, finished, taxonomy_index=taxonomy_index, place_names=place_names,
                     agency_names=agency_names, config=config)
                 if kind == "section_repair":
                     stats["section_repairs_succeeded" if outcome == "ok" else "section_repairs_failed"] += 1
+                if kind == "section_insert":
+                    stats["section_inserts_succeeded" if outcome == "ok" else "section_inserts_failed"] += 1
                 if kind == "section_audit_repair":
                     stats["section_audit_repairs_gated_ok" if outcome == "ok"
                           else "section_audit_repairs_gated_fail"] += 1
@@ -4004,9 +4232,15 @@ def run_generation(
                     st.queued.discard(k)
                     _advance(st)
                 elif outcome == "repair":
+                    # One missing value: only that value is put back, in a sentence of its own, and only
+                    # on the first repair of the section; a second miss falls back to the rewrite.
+                    use_insert = (config.insert_repair and len(missing) == 1 and kind in ("section",)
+                                  and sec.repairs == 0)
                     sec.repairs += 1
                     sec.repairs_total += 1
-                    queue.appendleft((st, "section_repair", (k, missing)))
+                    if use_insert:
+                        stats["section_inserts"] += 1
+                    queue.appendleft((st, "section_insert" if use_insert else "section_repair", (k, missing)))
                 else:
                     sec.done = False
                     _section_failed(st, k)
@@ -4899,6 +5133,29 @@ def tabular_report(accepted: List[dict]) -> dict:
     }
 
 
+CLAUSE_REPETITION_SHARE = 0.05
+
+
+def clause_repetition_report(accepted: List[dict]) -> dict:
+    """How often the same clause string recurs across the run's documents.
+
+    The clause bank is small, and one clause drawn into many documents is a string a model can memorise
+    and a benchmark can no longer be said to test. Reported, not acted on (`clause_bank.json` stays as it
+    is): the strings in more than `CLAUSE_REPETITION_SHARE` of the documents, with the count.
+    """
+    docs = len(accepted)
+    counts: collections.Counter = collections.Counter()
+    for r in accepted:
+        for clause in set(r.get("clause_literals", [])):
+            counts[clause] += 1
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    over = [{"clause": c, "documents": n, "share": round(n / docs, 3)} for c, n in ranked
+            if docs and n / docs > CLAUSE_REPETITION_SHARE and n >= 2]
+    return {"threshold_share": CLAUSE_REPETITION_SHARE, "documents": docs, "distinct_clauses": len(counts),
+            "over_threshold": over,
+            "max_share": round(ranked[0][1] / docs, 3) if ranked and docs else 0.0}
+
+
 def audit_report(states: List[DocState], accepted: List[dict], wall_seconds: float) -> dict:
     """Report what G11 found, what it repaired and what it cost.
 
@@ -5005,7 +5262,7 @@ def discard_record(st: DocState, dataset: str) -> dict:
         "sectioned": st.section_plan is not None,
         "section_plan": (sections_mod.summary(st.section_plan, st.record)
                          if st.section_plan is not None and st.record else None),
-        "audit_log": st.audit_log, "last_text": st.last_text,
+        "audit_log": st.audit_log, "recall": st.recall_log, "last_text": st.last_text,
         "planned": [dataclasses.asdict(pv) for pv in st.record.planned] if st.record else None,
         "state_stats": state_stats(st),
     }
@@ -5064,6 +5321,9 @@ def accepted_lines(st: DocState, mode: dataset_mod.DatasetMode, strategy: str) -
         "clause_extensions": result.get("clause_extensions", {}),
         "date_time_extensions": result.get("date_time_extensions", {}),
         "g7_labelled": result["g7_labelled"],
+        "provenance": recall.provenance(output, [(pv.type, pv.value) for pv in rec.planned if pv.value],
+                                        st.recall_added),
+        "recall": st.recall_log,
         "gate_log": st.gate_log, "tier_a_findings": result["tier_a_findings"],
         "seeded_clause_literals": _seeded_clause_literals(rec),
         "state_stats": state_stats(st),
@@ -5269,6 +5529,13 @@ def build_parser() -> argparse.ArgumentParser:
                         help="skip the G11 content audit (a second model pass per document)")
     parser.add_argument("--no-nynorsk-check", dest="nynorsk_gate", action="store_false",
                         help="count the Bokmål-only forms of Nynorsk documents (G17) but do not rewrite or reject")
+    parser.add_argument("--recall-auditor", action=argparse.BooleanOptionalAction, default=True,
+                        help="after every other gate, read the accepted text with the CPU span tagger and let the "
+                             "generator's own model decide each sentence the tagger flags and no label covers "
+                             "(gate G19_recall); --no-recall-auditor skips it")
+    parser.add_argument("--recall-tagger", default=None, metavar="PATH",
+                        help="tagger checkpoint directory for the recall auditor (default: "
+                             "models/tagger_norbert3_small_d2_2); `mock` selects the harness's stand-in")
     parser.add_argument("--max-audit-repairs", type=int, default=1,
                         help="targeted repair passes per attempt when G11 finds unlabelled "
                              "sensitive content")
@@ -5364,6 +5631,7 @@ def make_config(args: argparse.Namespace, ctx: RunContext) -> GenerationConfig:
         retries=args.retries, near_dup_threshold=args.near_dup_threshold,
         g7_policy=args.g7_policy, batch_size=args.batch_size, max_repairs=args.max_repairs,
         audit=args.audit, max_audit_repairs=args.max_audit_repairs, nynorsk_gate=args.nynorsk_gate,
+        recall_types=validate_labels_load_types(ctx.types_config_path),
         dataset=args.dataset, difficulty_weights=ctx.mode.difficulty_weights,
         negative_bank=ctx.negative_bank, negative_cap=args.negative_cap, sectioning=args.sectioning,
         section_retries=args.section_retries,
@@ -5553,6 +5821,19 @@ def build_report(args: argparse.Namespace, ctx: RunContext, plans: List[DocPlan]
         "G7_unplanned_pii_on_accepted": {"policy": args.g7_policy, "residual_findings": g7_mock_findings},
         "G7_false_positive_measurement_on_gold": g7_fp_report,
         "G11_content_audit": audit_report(states, accepted, wall_seconds),
+        "G19_recall_auditor": {"enabled": bool(getattr(args, "recall_auditor", False)),
+                               "tagger": getattr(args, "recall_tagger", None)
+                               or (recall.MOCK_TAGGER if args.backend == "mock" else recall.DEFAULT_TAGGER),
+                               **recall.recall_report([m for _l, m in store.accepted]),
+                               "documents_rejected": sum(
+                                   1 for d in discarded_records
+                                   if any(e["stage"] == "G19_recall" and not e.get("ok") for e in d["gate_log"])),
+                               "clause_bank_repetition": clause_repetition_report(accepted)},
+        "G19_consistency": {"rejections_in_failure_stages": sum(
+            1 for st in states for e in st.gate_log if not e.get("ok") and e.get("stage") == "G19_consistency"),
+            "by_code": dict(collections.Counter(
+                f.get("code", f.get("source", "?")) for st in states for e in st.gate_log
+                if not e.get("ok") and e.get("stage") == "G19_consistency" for f in e["detail"]))},
         "G16_G17_prose": prose_report(accepted),
         "coverage": coverage_report(accepted_meta_for_g5, ctx.schedulable, args.coverage_target, plan_report),
         "density": density_report(accepted, plans),
@@ -5755,6 +6036,12 @@ def run_windows(args: argparse.Namespace, ctx: RunContext, plans: List[DocPlan],
     n = args.n
     window = args.window or args.batch_size
     config = make_config(args, ctx)
+    # The tagger is loaded once per run, on the CPU, and only when the recall auditor is on.
+    if getattr(args, "recall_auditor", False):
+        config.recall_tagger = recall.load_tagger(
+            args.recall_tagger or (recall.MOCK_TAGGER if args.backend == "mock" else None))
+    else:
+        config.recall_tagger = None
     done = {doc_index(m["id"]) for _l, m in store.accepted} | {d["index"] for d in store.discarded}
     spans = [(s, min(s + window, n)) for s in range(0, n, window)]
     first = next((i for i, (a, b) in enumerate(spans) if any(k not in done for k in range(a, b))), len(spans))

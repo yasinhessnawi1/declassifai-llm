@@ -138,6 +138,43 @@ def normalise_clause(etype: str, span: str) -> Tuple[str, str, Optional[str]]:
     return etype, out, rule
 
 
+# -- B18: a BEHAVIORAL_PATTERN keeps the named or noun actor ------------------------------------------------
+
+# The clause bank writes a pattern without its actor (`ved flere anledninger oppsøkt fornærmedes bolig`), and
+# the model puts one in front: `Åse Brekke har ved flere anledninger oppsøkt ...`. The rulebook starts the span
+# at that actor and cuts only `har` and a bare pronoun, so the span is lengthened to the left over a name or a
+# noun actor and the verb that links it (`har`, `opptrer`, `er`). A pronoun is never an actor.
+_ACTOR_NOUN = (r"(?i:hundeeieren|dyreeieren|dyreholderen|eieren|eigaren|eier|eigar|bonden|holderen|innehaveren)")
+_ACTOR_LINK = (r"(?:(?i:har[ \t]+hatt|har|hadde|opptrer|opptrådte|oppfører[ \t]+seg|oppførte[ \t]+seg|"
+               r"er|var|virker|virket)[ \t]+)?")
+
+
+def extend_behavioral_actor(text: str, spans: Sequence[str], persons: Iterable[str]) -> Dict[str, List[str]]:
+    """Lengthen each BEHAVIORAL_PATTERN span to the named or noun actor written just before it (B18).
+
+    Args:
+        text: The document.
+        spans: The BEHAVIORAL_PATTERN strings.
+        persons: The PERSON strings; a name among them is a named actor.
+
+    Returns:
+        `{span: [longer forms]}` for the spans that have an actor before some occurrence. The caller
+        adds the longer forms; a short form whose every occurrence lies inside one is then pruned.
+    """
+    names = "|".join(re.escape(n) for n in sorted({p for p in persons if p}, key=len, reverse=True))
+    actor = rf"(?:(?<![\wæøåÆØÅ])(?:{names})|(?<![\wæøåÆØÅ]){_ACTOR_NOUN})" if names else rf"(?<![\wæøåÆØÅ]){_ACTOR_NOUN}"
+    rx = re.compile(rf"(?P<lead>{actor}[ \t]+{_ACTOR_LINK})$")
+    longer: Dict[str, List[str]] = {}
+    for span in spans:
+        for a, _b in occurrences(text, span):
+            m = rx.search(text[max(0, a - 120):a])
+            if m:
+                form = text[a - len(m.group("lead")):a] + span
+                if form not in longer.setdefault(span, []):
+                    longer[span].append(form)
+    return {k: v for k, v in longer.items() if v}
+
+
 # -- B12: an employment span runs over its directly attached employer ----------------------------
 
 _EMPLOYER_PREP_RE = re.compile(r"[ \t]+(?:hos|ved|i|på|av)[ \t]+")
@@ -338,7 +375,8 @@ def url_tied_to_person(url: str, persons: Iterable[str]) -> bool:
 _KIN_STEMS = (
     r"ektefelle|ektemann|ektemake|kone|hustru|ekskone|eksmann|kjæreste|forlovede|sønn|son|datter|dotter|barn|"
     r"mor|far|bror|søster|syster|svigermor|svigerfar|svigersønn|svigerdatter|svoger|svigerinne|onkel|tante|"
-    r"niese|nevø|fetter|kusine|bestemor|bestefar|farmor|mormor|farfar|morfar|stefar|stemor|stesønn|steddatter"
+    r"niese|nevø|fetter|kusine|bestemor|bestefar|farmor|mormor|farfar|morfar|stefar|stemor|stesønn|steddatter|"
+    r"forelder|foresatt"
 )
 _KIN_NOUN = rf"(?i:(?:{_KIN_STEMS})(?:en|n|a|et|ene)?)"
 _KIN_LEAD = (r"(?i:(?:(?:hans|hennes|hennar|deira|deres|sin|si|sitt|sine|din|di|ditt|dine|min|mi|mitt|mine|"
@@ -354,6 +392,9 @@ def _names_alternation(names: Iterable[str]) -> str:
 
 _GENERIC_REFERENT = (r"(?:hovedpersonen|hovudpersonen|søkeren|søkjaren|søkjar|søker|pasienten|klienten|eleven|"
                      r"vedkommende|den\s+mistenkte|den\s+siktede|mistenkte|siktede|saken|saka)")
+# `søkers mor`, `barnets far`: the generic person of the document in the genitive, then a kin noun.
+_GENERIC_OWNER = (r"(?:hovedpersonens|hovudpersonens|søkers|søkjars|søkerens|søkjarens|pasientens|klientens|"
+                  r"barnets|elevens|vedkommendes)")
 _POSSESSIVE_AFTER = r"(?:[ \t]+(?i:din|di|ditt|dine|hans|hennes|hennar|deira|deres|vår|vårt))?"
 
 
@@ -384,15 +425,17 @@ def sweep_kin(text: str, covered: List[Tuple[int, int]], persons: Iterable[str])
     joiner = r"[ \t]+(?i:til|av)[ \t]+"
     kin_re = re.compile(
         rf"\b{_KIN_LEAD}{_KIN_NOUN}(?![\wæøåÆØÅ]){_POSSESSIVE_AFTER}"
-        rf"(?:{joiner}(?P<obj>{name}|(?i:{_GENERIC_REFERENT})(?![\wæøåÆØÅ])))?(?:,?[ \t]+(?P<who>{name}))?")
-    owned_re = re.compile(rf"\b(?:{owner})[ \t]+{_KIN_NOUN}(?![\wæøåÆØÅ])")
+        rf"(?:{joiner}(?P<obj>{name}|(?i:{_GENERIC_REFERENT})(?![\wæøåÆØÅ])))?"
+        rf"(?:,?[ \t]+(?P<who>{name}))?")
+    owned_re = re.compile(rf"\b(?:{owner}|(?i:{_GENERIC_OWNER}))[ \t]+{_KIN_NOUN}(?![\wæøåÆØÅ])")
     partner_re = re.compile(
         rf"\b{_KIN_LEAD}(?i:samboer|sambuar|samboar)(?i:en)?(?![\wæøåÆØÅ]){_POSSESSIVE_AFTER}[ \t]*,?[ \t]*(?P<who>{name})")
     status_re = re.compile(
         rf"\b{_STATUS_WORD}[ \t]+(?:med|frå|fra|etter)[ \t]+(?P<who>{name})")
     candidates = []
     for m in kin_re.finditer(text):
-        if not (m.group("obj") or m.group("who")):
+        owned = re.match(r"(?i:hans|hennes|hennar|deira|deres|sin|si|sitt|sine)[ \t]", m.group(0))
+        if not (m.group("obj") or m.group("who") or owned):
             continue
         noun = re.search(rf"{_KIN_NOUN}", m.group(0))
         if noun and noun.group(0).lower().startswith(("samboer", "sambuar")):
@@ -454,10 +497,46 @@ def sweep_employment(text: str, covered: List[Tuple[int, int]], orgs: Iterable[s
     return findings
 
 
+# `han arbeider som rådgjevar`, `jobber som lærer`: the verb and the role are EMPLOYMENT (B12), as the gold sets
+# have them; the attached employer, if any, is added by `extend_employment_spans`.
+_WORK_AS_RE = re.compile(
+    rf"(?<![\wæøåÆØÅ]){_EMPLOYMENT_VERB}[ \t]+som[ \t]+(?:(?i:en|ein|ei|et|eit)[ \t]+)?(?P<role>[\wæøåÆØÅ]+)(?![\wæøåÆØÅ])")
+_SUBJECT_BEFORE_RE = re.compile(r"(?:(?i:han|hun|ho|hen)|{names})[ \t]+(?:(?i:også|nå|no|fortsatt|framleis)[ \t]+)?$")
+
+
+def sweep_work_as(text: str, covered: List[Tuple[int, int]], persons: Iterable[str],
+                  lexicon: Optional[Sequence[str]] = None) -> List[dict]:
+    """`arbeider som X` where X is a professional role and the subject is a named person or a pronoun."""
+    import gendoc_genres as genres_mod
+    roles = {w.lower() for w in (lexicon if lexicon is not None else genres_mod.professional_lexicon())}
+    names = "|".join(re.escape(n) for n in sorted({p for p in persons if p}, key=len, reverse=True)) or r"(?!)"
+    subject = re.compile(_SUBJECT_BEFORE_RE.pattern.replace("{names}", names))
+    findings = []
+    for m in _WORK_AS_RE.finditer(text):
+        role = m.group("role").lower()
+        if role not in roles and not role.endswith(gates._TITLE_ENDINGS):
+            continue
+        if not subject.search(text[max(0, m.start() - 80):m.start()]):
+            continue
+        if gates._is_covered(m.start(), m.end(), covered):
+            continue
+        findings.append({"pattern": "works_as_role", "match": m.group(0), "start": m.start(), "end": m.end(),
+                         "action": "label", "label_type": "EMPLOYMENT"})
+    return findings
+
+
 # -- a bare kin noun is FAMILY_RELATION ---------------------------------------------------------------------------
 
 _BARE_KIN = (r"ektefellen|ektemannen|konen|kona|moren|mora|faren|fara|sønnen|sonen|datteren|dottera|dotteren|"
-             r"søsteren|systera|broren|barnet|ektefellene|foreldrene|foreldra|besteforeldrene")
+             r"søsteren|systera|broren|barnet|ektefellene|foreldrene|foreldra|besteforeldrene|forelderen")
+# These can mean something other than a relative (`faren for gjentakelse`, `foreldra saksopplysningar`), so they are
+# labelled only before punctuation or a word from `_BARE_KIN_AFTER`; the others are kin whatever follows them.
+_BARE_KIN_SET = set(_BARE_KIN.split("|"))
+_BARE_KIN_AMBIGUOUS = {"faren", "fara", "foreldrene", "foreldra", "besteforeldrene"}
+# `har en datter`, `som forelder`: the indefinite noun after the verb or `som` that introduces a relative.
+_KIN_INDEFINITE = (r"(?:(?i:(?:har|hadde|fikk|fekk|har fått)[ \t]+(?:en|ein|ei|et|eit)[ \t]+)|(?i:som[ \t]+))"
+                   r"(?P<noun>(?i:datter|dotter|sønn|son|forelder|mor|far|søster|syster|bror|ektefelle|ektemann|kone|"
+                   r"svoger|svigerinne|niese|nevø|tante|onkel))(?![\wæøåÆØÅ])")
 _BARE_KIN_AFTER = {
     "er", "var", "har", "hadde", "bor", "bur", "ble", "vart", "blei", "skal", "kan", "vil", "må", "og", "eller", "men",
     "som", "til", "av", "i", "på", "med", "hans", "hennes", "hennar", "deira", "deres", "sin", "si", "sitt", "ikke",
@@ -492,13 +571,17 @@ def sweep_bare_kin(text: str, covered: List[Tuple[int, int]], protected: Sequenc
                          "action": "label", "label_type": "FAMILY_RELATION"})
         del sentence
 
-    for m in re.finditer(rf"(?<![\wæøåÆØÅ\-])(?i:{_BARE_KIN})(?![\wæøåÆØÅ\-])", text):
+    for m in re.finditer(rf"(?<![\wæøåÆØÅ\-])(?i:{_BARE_KIN})(?i:s)?(?![\wæøåÆØÅ\-])", text):
         after = re.match(r"[ \t]*([\wæøåÆØÅ]+)?", text[m.end():m.end() + 30])
         nxt = (after.group(1) or "").lower() if after else ""
         glued = text[m.end():m.end() + 1] in ".,;:!?)»\"'" or text[m.end():m.end() + 1] in ("", "\n") or text[m.end():m.end() + 1].isspace() and not nxt
-        if not (glued or nxt in _BARE_KIN_AFTER):
+        low = m.group(0).lower()
+        word = low[:-1] if low not in _BARE_KIN_SET and low[:-1] in _BARE_KIN_SET else low
+        if word in _BARE_KIN_AMBIGUOUS and not (glued or nxt in _BARE_KIN_AFTER):
             continue
         emit(m.start(), m.end(), "bare_kin_noun")
+    for m in re.finditer(_KIN_INDEFINITE, text):
+        emit(m.start("noun"), m.end("noun"), "bare_kin_noun")
     for m in re.finditer(r"(?<![\wæøåÆØÅ])(?i:far[ \t]+og[ \t]+mor|mor[ \t]+og[ \t]+far)(?![\wæøåÆØÅ])", text):
         emit(m.start(), m.end(), "bare_kin_noun")
     for m in re.finditer(r"(?<![\wæøåÆØÅ])(?i:(?:hans|hennes|hennar|deira|deres|sine|sin)[ \t]+(?:(?:eneste|felles)[ \t]+)?"
@@ -559,6 +642,7 @@ def sweep_mentions(text: str, output: Dict[str, List[str]], protected: Sequence[
     persons = output.get("PERSON", [])
     found = sweep_kin(text, covered, persons)
     found += gates._without_overlaps(sweep_employment(text, covered, output.get("ORGANIZATION", [])), found)
+    found += gates._without_overlaps(sweep_work_as(text, covered, persons), found)
     found += gates._without_overlaps(sweep_bare_kin(text, covered, protected), found)
     found += gates._without_overlaps(sweep_vague_psychological(text, covered, persons), found)
     return found
@@ -587,6 +671,12 @@ _PLACEHOLDER_VALUE_RES = [
     ("postal_filler", re.compile(r"(?<![\d.])12345[ \t]+[A-ZÆØÅ][a-zæøå]+")),
     ("zero_run", re.compile(r"(?<![\d])(?:\d{0,4}[\-/])?0{4,}(?!\d)")),
     ("value_given_by_someone", re.compile(r"\((?:Adresse|Telefon|E-post|Fødselsnummer)[^)\n]{0,20} oppgitt av [^)\n]{2,40}\)")),
+    ("no_value_stated", re.compile(
+        r"(?m)^[ \t*\-•]*[A-ZÆØÅ][\wæøå ./]{1,30}:\**[ \t]*\(?(?:ingen|inga|ikke|ikkje|mangler|manglar)\b[^\n]{0,80}"
+        r"\b(?:oppgitt|oppgjeve|registrert|angitt|liste\w*)\b[^\n]{0,30}$")),
+    ("deferred_date_value", re.compile(r"(?m)^[ \t*\-•]*\**Dato\**[ \t]*:\**[ \t]*(?:innen|innan|snarest|iht|i henhold)\b[^\n]*$",
+                                      re.IGNORECASE)),
+    ("list_name_as_value", re.compile(r"(?m)^[ \t*\-•]*\**(?:Vedlagt|Vedlegg)\**[ \t]*:\**[ \t]*Vedleggsliste[ \t]*$")),
     ("dashes_as_value", re.compile(r"(?m)^[ \t*\-•]*[A-ZÆØÅ][\wæøå ./]{1,30}:\**[ \t]*[\-—–_.]{2,}[ \t]*$")),
 ]
 
@@ -993,6 +1083,12 @@ def apply_conventions(text: str, output: Output, *, birth_forms: Optional[Set[st
             if new_span not in rebuilt[new_type]:
                 rebuilt[new_type].append(new_span)
     out = rebuilt
+
+    # 1b. B18: a BEHAVIORAL_PATTERN keeps the named or noun actor written before it
+    for span, forms in extend_behavioral_actor(text, out.get("BEHAVIORAL_PATTERN", []), out.get("PERSON", [])).items():
+        for form in forms:
+            _add(out, "BEHAVIORAL_PATTERN", form)
+            change("BEHAVIORAL_PATTERN", span, form, "behavioral_pattern_keeps_its_actor")
 
     # 2. a FAX_NUMBER needs a fax label
     for value in list(out.get("FAX_NUMBER", [])):

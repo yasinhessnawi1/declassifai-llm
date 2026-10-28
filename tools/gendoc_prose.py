@@ -76,6 +76,10 @@ _META_PATTERNS: Dict[str, "re.Pattern"] = {
     "document_date_phrase": re.compile(
         r"\b(?:på|per|ved)\s+dokumentets\s+dato\b|\bdokumentets\s+dato\s+(?:er|var)\b|\bdato\s+for\s+dette\s+dokumentet\b",
         re.IGNORECASE),
+    # "Dokumentet er under utarbeiding", "Dette dokumentet er en bekymringsmelding til barneverntjenesten"
+    "document_status_statement": re.compile(
+        r"\bdokumentet\s+er\s+under\s+utarbeid\w*|\bdette\s+dokumentet\s+er\s+(?:en|et|ei|eit|ein)\s+\w+",
+        re.IGNORECASE),
     # "Opplysningene er registrerte fakta som inngår i den administrative prosessen"
     "registered_facts_filler": re.compile(
         r"\bregistrerte?\s+fakta\s+som\s+(?:inngår|inngår|ligg|ligger)\b", re.IGNORECASE),

@@ -53,6 +53,7 @@ clauses with their category.
 from __future__ import annotations
 
 import abc
+import json
 import random
 import re
 from typing import List, Optional, Tuple
@@ -61,6 +62,7 @@ import gendoc_genres as genres_mod
 
 
 MANIFEST_SENTINEL = "<<<MANIFEST>>>"
+NOT_PII_REPLY = "NOT_PII"
 DRAFT_OPEN = "<<<UTKAST>>>"
 DRAFT_CLOSE = "<<<SLUTT PÅ UTKAST>>>"
 CUDA_CONTEXT_MB = 500  # a CUDA context costs this much beyond what torch reports as reserved
@@ -103,8 +105,8 @@ class GenerationBackend(abc.ABC):
 
 
 _MANIFEST_LINE_RE = re.compile(
-    r"^(VALUE|CLAUSE_SEEDED|CLAUSE_MARKED|NEGATIVE|SEED|META|REPAIR|MISSING|AUDIT|AUDIT_REPAIR|REMOVE|REWRITE|KEEP"
-    r"|SECTION|HEADING|LAST|CLAUSE|ROLE|AVOID)\|(.*)$"
+    r"^(VALUE|CLAUSE_SEEDED|CLAUSE_MARKED|NEGATIVE|SEED|META|REPAIR|MISSING|AUDIT|AUDIT_REPAIR|REMOVE|REWRITE|KEEP|RECALL"
+    r"|SECTION|HEADING|LAST|CLAUSE|ROLE|AVOID|INSERT)\|(.*)$"
 )
 
 # Sentinels the audit prompt wraps the document in; duplicated from
@@ -121,6 +123,8 @@ AUDIT_CLOSE = "<<<SLUTT PÅ DOKUMENT>>>"
 # contains either, so a clean mock document audits clean.
 MOCK_ELABORATION_CUE = "og har difor eit vedvarande rusproblem"
 MOCK_FRAMING_CUE = "relevant for etterforskningen"
+# The mock's stand-in for the auditor's Task D (a sentence that contradicts another in the same document).
+MOCK_INCONSISTENCY_CUE = "som motsier det som står tidligere i dokumentet"
 
 # The mock's stand-in for the auditor's Task B: a sentence is a framing finding when it
 # names a special category and says it bears on suspicion, risk, credibility or an
@@ -373,6 +377,10 @@ class MockBackend(GenerationBackend):
         for prompt in prompts:
             if "\nSECTION|" in prompt and "\nREPAIR|" not in prompt:
                 outputs.append(self._fill_section(prompt))
+            elif "\nINSERT|1" in prompt:
+                outputs.append(self._insert(prompt))
+            elif "\nRECALL|1" in prompt:
+                outputs.append(self._recall(prompt))
             elif "\nAUDIT|1" in prompt:
                 outputs.append(self._audit(prompt))
             elif "\nAUDIT_REPAIR|1" in prompt:
@@ -382,6 +390,29 @@ class MockBackend(GenerationBackend):
             else:
                 outputs.append(self._fill(prompt))
         return outputs
+
+    def _recall(self, prompt: str) -> str:
+        """Mock the recall auditor's decision on one candidate sentence.
+
+        The sentence sits between the `<<<SETNING>>>` markers and the tagger's `CANDIDATE|type|string`
+        lines are in the manifest. A sentence with `usikker` in it is one the mock cannot decide (a reply
+        that is not the format), one with `generelt` is not about a person (`NOT_PII`), a candidate
+        `migrene` is answered with a span that is not in the sentence; every other candidate is
+        answered with the string itself under the candidate's type, as the model would write a span that
+        needs no cut.
+        """
+        sentence = prompt.split("<<<SETNING>>>\n", 1)[1].split("\n<<<SLUTT PÅ SETNING>>>", 1)[0]
+        manifest = prompt.split(MANIFEST_SENTINEL, 1)[1]
+        candidates = [line.split("|", 2)[1:] for line in manifest.splitlines() if line.startswith("CANDIDATE|")]
+        if "usikker" in sentence:
+            return "Jeg er usikker på denne."
+        if "generelt" in sentence.lower():
+            return NOT_PII_REPLY
+        lines: List[str] = []
+        for etype, string in candidates:
+            span = string + " hos henne" if string == "migrene" else string
+            lines.append(json.dumps({"type": etype, "span": span}, ensure_ascii=False))
+        return "\n".join(lines) if lines else NOT_PII_REPLY
 
     @staticmethod
     def _audited_document(prompt: str) -> str:
@@ -414,6 +445,8 @@ class MockBackend(GenerationBackend):
                 findings.append(f"FUNN|RAMME|{stripped}")
             elif MOCK_ELABORATION_CUE in stripped:
                 findings.append(f"FUNN|SENSITIV|{stripped}")
+            elif MOCK_INCONSISTENCY_CUE in stripped:
+                findings.append(f"FUNN|KONFLIKT|{stripped}")
             elif (_MOCK_SPECIAL_RE.search(stripped) and not _MOCK_SUPPORT_RE.search(stripped)
                   and any(not _MOCK_NEGATED_RE.search(stripped[max(0, m.start() - 25):m.start()])
                           for m in _MOCK_RELEVANCE_RE.finditer(stripped))):
@@ -512,6 +545,15 @@ class MockBackend(GenerationBackend):
         return draft + "".join(
             f" Dette gjelder også {m} {roles[m]}." if m in roles
             else f" Det er også registrert at dette gjelder {m}." for m in missing)
+
+    def _insert(self, prompt: str) -> str:
+        """Mock the one-sentence insertion: the missing value in a sentence of its own."""
+        manifest = prompt.split(MANIFEST_SENTINEL, 1)[1]
+        missing = [line.split("|", 1)[1] for line in manifest.splitlines() if line.startswith("MISSING|")]
+        roles = {line.split("|")[1]: line.split("|")[2] for line in manifest.splitlines() if line.startswith("ROLE|")}
+        value = missing[0]
+        return f"Dette gjelder også {value} {roles[value]}." if value in roles \
+            else f"Det er også registrert at dette gjelder {value}."
 
     def _parse_manifest(self, prompt: str):
         """Read the manifest: `(values, seeded clauses, marked types, negatives, seed, form, roles)`.

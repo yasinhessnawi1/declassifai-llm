@@ -307,7 +307,8 @@ _INSTITUTION_SUFFIXES = {
 # document, and "NN 23517" is a vehicle registration the generator itself
 # produces; under IGNORECASE the first discarded two pilot v3 documents.
 _PLACEHOLDER_RE = re.compile(
-    r"\[[^\[\]\n]{2,60}\]"
+    r"\[[^\[\]\n]{2,160}\]"
+    r"|\((?:ingen|inga|ikke|ikkje|mangler|manglar)[^()\n]{0,60}\b(?:oppgitt|oppgjeve|registrert|angitt|liste\w*)\b[^()\n]{0,30}\)"
     r"|<[^<>\n]{2,40}>"
     r"|\b(?:X{3,}|x{3,})\b|\d{4,}[Xx]{3,}|(?-i:\bN\.N\.|\bNN\b(?![ \t]?\d))"
     r"|\((?:sett inn|fyll inn|set inn)[^)]*\)"
@@ -337,6 +338,59 @@ def gate_placeholders(text: str) -> Tuple[bool, List[str]]:
             continue
         hits.append(token)
     return not hits, hits
+
+
+# -- G12: a degenerate list ----------------------------------------------------------------------
+
+_LIST_ITEM_RE = re.compile(r"^[ \t]*(?:\d{1,3}[.)]|[-*•])[ \t]+(?P<item>\S.*)$")
+MAX_LIST_ITEMS = 25
+MIN_NEAR_IDENTICAL_RUN = 6
+
+
+def _item_words(item: str) -> Set[str]:
+    return {w for w in re.findall(r"[\wæøåÆØÅ]+", item.lower()) if len(w) >= 2}
+
+
+def degenerate_lists(text: str) -> List[dict]:
+    """Lists that ran away: more than `MAX_LIST_ITEMS` items, or a run of near-identical items.
+
+    The model sometimes falls into a numbered list that never ends and whose items drift into nonsense
+    (`referanser om møtestats`, `møtedepartement`, `møtedirektorat`). An item with a digit in it is a
+    ledger line (a payment, a date) and is never counted: such a list is long and alike on purpose.
+
+    Args:
+        text: The generated document or section.
+
+    Returns:
+        One dict per bad list: `{"kind": "too_many_items" | "near_identical_items", "items", "first"}`.
+    """
+    runs: List[List[str]] = []
+    current: List[str] = []
+    for line in text.split("\n"):
+        m = _LIST_ITEM_RE.match(line)
+        if m:
+            current.append(m.group("item"))
+        elif line.strip():
+            if current:
+                runs.append(current)
+            current = []
+    if current:
+        runs.append(current)
+    found = []
+    for run in runs:
+        plain = [item for item in run if not _DIGIT_RE.search(item)]
+        if len(plain) > MAX_LIST_ITEMS:
+            found.append({"kind": "too_many_items", "items": len(plain), "first": plain[0][:80]})
+            continue
+        streak, best = 1, 1
+        for prev, cur in zip(plain, plain[1:]):
+            a, b = _item_words(prev), _item_words(cur)
+            alike = min(len(a), len(b)) >= 3 and len(a & b) / min(len(a), len(b)) >= 0.6
+            streak = streak + 1 if alike else 1
+            best = max(best, streak)
+        if best >= MIN_NEAR_IDENTICAL_RUN:
+            found.append({"kind": "near_identical_items", "items": best, "first": plain[0][:80]})
+    return found
 
 
 def gate_name_collision(
@@ -670,6 +724,18 @@ _GENDER_APPOSITIVE_RE = re.compile(
 )
 
 
+# An age after a comma inside a parenthetical (`Ronny Brekke (mann, 20 år)`, `(sønnen til hovedpersonen; mann, 1 år)`)
+# or after a name and a title (`Ahmad Rahimi, rådgiver, 38 år, har ...`). `som har 44 år` is not here: it is not
+# clear that it is an age, and a duration reads the same.
+_AGE_TAIL = r"(?:(?=[ \t]?[,.;)])|(?=$)|(?=[ \t]+(?:og|som|har|er|var|ble|vart|blei|bor|bur)\b))"
+_AGE_PAREN_RE = re.compile(
+    r"(?:\b[A-ZÆØÅ][\wæøå\-]+[ \t]+[A-ZÆØÅ][\wæøå\-]+[ \t]+\([^()\n]{0,80}?[,;][ \t]*(?P<named>\d{1,3} år)"
+    r"|\([^()\n]{0,80}?\b(?:mann|kvinne|gutt|jente|sønn\w*|son\w*|datter\w*|dotter\w*)\b[^()\n]{0,40}?[,;][ \t]*(?P<sexed>\d{1,3} år))"
+    + _AGE_TAIL)
+_AGE_TITLE_RE = re.compile(
+    r"\b[A-ZÆØÅ][\wæøå\-]+(?:[ \t]+[A-ZÆØÅ][\wæøå\-]+)*,[ \t]+[a-zæøå]+(?:[ \t]+[a-zæøå]+){0,2},[ \t]+(\d{1,3} år)" + _AGE_TAIL)
+
+
 def sweep_ages(text: str, covered: List[Tuple[int, int]]) -> List[dict]:
     """Find stated ages (and the sex noun beside them) not covered by a planned span; these are labelled, not rejected."""
     findings, seen = [], []
@@ -687,6 +753,11 @@ def sweep_ages(text: str, covered: List[Tuple[int, int]]) -> List[dict]:
         emit(m.start(1), m.end(1), "age_appositive", "AGE")
     for m in _AGE_SEX_NOUN_RE.finditer(text):
         emit(m.start(1), m.end(1), "age_after_sex_noun", "AGE")
+    for m in _AGE_PAREN_RE.finditer(text):
+        group = "named" if m.group("named") else "sexed"
+        emit(m.start(group), m.end(group), "age_in_parenthetical", "AGE")
+    for m in _AGE_TITLE_RE.finditer(text):
+        emit(m.start(1), m.end(1), "age_after_title", "AGE")
     for m in _GENDER_APPOSITIVE_RE.finditer(text):
         group = 1 if m.group(1) else 2
         emit(m.start(group), m.end(group), "gender_appositive", "GENDER")
@@ -1679,6 +1750,29 @@ def role_word_violations(text: str, roles: Sequence[dict], earlier: str = "") ->
     return violations
 
 
+# The endings of a professional title: a capitalised word with one, right before a person's name, is a role word.
+_TITLE_ENDINGS = (
+    "leder", "leiar", "sjef", "ansvarlig", "ansvarleg", "behandler", "handsamar", "rådgiver", "rådgjevar",
+    "konsulent", "etterforsker", "etterforskar", "koordinator", "inspektør", "advokat", "psykolog", "sykepleier",
+    "sjukepleiar", "jurist", "revisor", "megler", "veileder", "rettleiar", "fullmektig", "sekretær", "direktør",
+    "terapeut", "pedagog", "lærer", "lærar", "forsvarer", "forsvarar", "saksbehandler", "sakshandsamar",
+)
+_TITLE_MIN_CHARS = 6
+
+
+def _titles_before_names(text: str, mentions: Sequence[Tuple[int, int]]) -> Set[str]:
+    """The words (first letter lowered) that stand directly before a name mention and end like a professional title."""
+    found: Set[str] = set()
+    for start, _end in mentions:
+        m = re.search(r"([" + _LETTERS + r"]+)[ \t]+$", text[max(0, start - 40):start])
+        if not m:
+            continue
+        word = m.group(1)
+        if len(word) >= _TITLE_MIN_CHARS and word.lower().endswith(_TITLE_ENDINGS):
+            found.add(word[:1].lower() + word[1:])
+    return found
+
+
 def sweep_unplanned_roles(
     text: str, person_names: Sequence[str], lexicon: Sequence[str], planned_words: Sequence[str],
     employment_spans: Sequence[str] = (),
@@ -1717,6 +1811,9 @@ def sweep_unplanned_roles(
         return []
     labelled = _covered_intervals(text, employment_spans)
     planned = set(planned_words)
+    # A title the lexicon does not list (`Etterforskingsleder Bjørn Amundsen`, `Saksansvarlig Lars Brekke`) is a role
+    # word all the same when it stands right before a name and ends like one.
+    lexicon = sorted(set(lexicon) | _titles_before_names(text, mentions))
     candidates: Dict[str, List[dict]] = collections.defaultdict(list)
     for word in lexicon:
         if word in planned:
