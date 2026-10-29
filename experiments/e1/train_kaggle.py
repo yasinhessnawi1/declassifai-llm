@@ -31,6 +31,7 @@ ap.add_argument("--max-steps", type=int, default=0, help="stop after this many s
 ap.add_argument("--teacher-docs", type=int, default=0, help="0 = all; else sample this many teacher rows, length-stratified; all slice rows kept")
 ap.add_argument("--loss", choices=["full", "assistant"], default="full", help="full = every token (as the first teacher), assistant = answer tokens only")
 ap.add_argument("--fla", choices=["auto", "off"], default="auto")
+ap.add_argument("--kernel", choices=["auto", "torch"], default="auto", help="torch = force the pure-torch linear-attention path (speed comparison)")
 ap.add_argument("--check-fla", action="store_true", help="compare fla and torch linear attention on one sample, then exit")
 ap.add_argument("--accum", type=int, default=32, help="sequences per optimiser step, over all GPUs")
 ap.add_argument("--lr", type=float, default=1e-4)
@@ -131,9 +132,33 @@ params = [p for p in model.parameters() if p.requires_grad]
 n_tr = sum(p.numel() for p in params)
 log(f"trainable {n_tr/1e6:.1f}M  dtype {params[0].dtype}  load {time.time()-T0:.0f}s  "
     f"mem {torch.cuda.memory_allocated()/2**30:.1f} GB")
-fast = [m for m in inner.modules() if hasattr(m, "chunk_gated_delta_rule")]
-if fast:
-    log("linear-attention kernel:", getattr(fast[0].chunk_gated_delta_rule, "__module__", "?"), f"({len(fast)} layers)")
+import transformers
+lin = [m for m in inner.modules() if "deltanet" in type(m).__name__.lower() or "linearattn" in type(m).__name__.lower()]
+lin_mod = sys.modules[type(lin[0]).__module__] if lin else None
+fast = [m for m in lin if "chunk_gated_delta_rule" in vars(m)]
+_orig = {"inst": [vars(m).get("chunk_gated_delta_rule") for m in fast],
+         "glob": getattr(lin_mod, "chunk_gated_delta_rule", None) if lin_mod else None}
+_torch_fn = getattr(lin_mod, "torch_chunk_gated_delta_rule", None) if lin_mod else None
+
+
+def set_kernel(use_torch):
+    """Switch the gated-delta-rule kernel of every linear-attention layer between fla and the torch path."""
+    for m, o in zip(fast, _orig["inst"]):
+        m.chunk_gated_delta_rule = _torch_fn if use_torch else o
+    if lin_mod is not None and hasattr(lin_mod, "chunk_gated_delta_rule"):
+        lin_mod.chunk_gated_delta_rule = _torch_fn if use_torch else _orig["glob"]
+
+
+def kernel_name():
+    f = (vars(fast[0]).get("chunk_gated_delta_rule") if fast else None) or (getattr(lin_mod, "chunk_gated_delta_rule", None) if lin_mod else None)
+    return f"{getattr(f, '__module__', None)}.{getattr(f, '__name__', None)}"
+
+
+log(f"transformers {transformers.__version__}  linear layers {len(lin)} ({type(lin[0]).__name__ if lin else None}, "
+    f"module {type(lin[0]).__module__ if lin else None})  instance-kernel layers {len(fast)}  kernel {kernel_name()}")
+if args.kernel == "torch":
+    set_kernel(True)
+    log("forced torch linear-attention path; kernel now", kernel_name())
 
 
 def hidden(ids):
@@ -166,12 +191,9 @@ if args.check_fla:
         if isinstance(m_, torch.nn.Dropout):  # stay in train mode so gradient checkpointing keeps memory low
             m_.p = 0.0
     model.train()
-    out_kernel = fast[0].chunk_gated_delta_rule if fast else None
     for mode in ("fla", "torch"):
-        if mode == "torch":
-            from transformers.models.qwen3_5 import modeling_qwen3_5 as mq
-            for m in fast:
-                m.chunk_gated_delta_rule = mq.torch_chunk_gated_delta_rule
+        set_kernel(mode == "torch")
+        log("mode", mode, "kernel", kernel_name())
         model.zero_grad(set_to_none=True)
         with torch.autocast("cuda", dtype=torch.float16):
             h = hidden(ids).float()
@@ -180,15 +202,15 @@ if args.check_fla:
         g = torch.cat([q.grad.flatten().float() for n, q in model.named_parameters() if q.requires_grad and q.grad is not None])
         out[mode] = (h.detach().cpu(), loss.item(), g.cpu())
         log(mode, "loss", loss.item(), "grad norm", g.norm().item())
+    res_k = kernel_name()
     dh = (out["fla"][0] - out["torch"][0]).abs()
     cos = torch.nn.functional.cosine_similarity(out["fla"][2], out["torch"][2], dim=0).item()
     res = {"hidden_max_abs_diff": dh.max().item(), "hidden_mean_abs_diff": dh.mean().item(),
            "hidden_mean_abs": out["torch"][0].abs().mean().item(), "loss_fla": out["fla"][1],
            "loss_torch": out["torch"][1], "grad_cosine": cos,
-           "kernel": getattr(fast[0].chunk_gated_delta_rule, "__module__", "?") if fast else None}
+           "kernel_fla_mode": res_k}
     # worst case for memory: the longest sequence, fla path, forward + backward
-    for m in fast:
-        m.chunk_gated_delta_rule = out_kernel
+    set_kernel(False)
     model.train(); model.zero_grad(set_to_none=True); torch.cuda.reset_peak_memory_stats()
     longest = max(rows, key=lambda r: r["n_tok"]); lid, lp = encode(longest)
     t = time.time()
@@ -199,10 +221,12 @@ if args.check_fla:
                 "longest_peak_gb": torch.cuda.max_memory_allocated() / 2**30})
     log("FLA CHECK", json.dumps(res))
     if rank == 0:
+        os.makedirs(args.out, exist_ok=True)
         json.dump(res, open(os.path.join(args.out, "fla_check.json"), "w"))
     sys.exit(0)
 
 opt = bnb.optim.AdamW8bit(params, lr=args.lr, weight_decay=0.01, betas=(0.9, 0.999))
+# trainer-version: kernel-switch
 scaler = torch.amp.GradScaler("cuda", init_scale=2.0 ** 8)
 warm = max(1, int(round(args.warmup * total_steps)))
 
