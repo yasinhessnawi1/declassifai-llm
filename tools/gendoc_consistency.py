@@ -305,7 +305,8 @@ def spouse_conflicts(text: str, names: Sequence[str]) -> List[dict]:
     return findings
 
 
-_ACCOUNT_CUE = re.compile(r"(?:konto\w*|iban|bankkonto\w*)\b[^\n.;]{0,25}?$", re.IGNORECASE)
+# An IBAN is a type of its own (planned apart from the account number), so it is not compared with the accounts.
+_ACCOUNT_CUE = re.compile(r"(?:konto\w*|bankkonto\w*)\b[^\n.;]{0,25}?$", re.IGNORECASE)
 _ACCOUNT_RE = re.compile(r"(?<![\d.])(?:NO\d{2}[ ]?\d{4}[ ]?\d{2}[ ]?\d{5}|\d{4}[ .]?\d{2}[ .]?\d{5})(?![\d])")
 _MANY_ACCOUNTS = re.compile(r"(?:flere|ulike|forskjellige|begge|to|tre|fire|alle)[ \t]+kontoer|kontoene|kontoane", re.IGNORECASE)
 
@@ -317,8 +318,10 @@ def account_conflicts(text: str, names: Sequence[str]) -> List[dict]:
         return []
     accounts: List[Tuple[int, str]] = []
     for m in _ACCOUNT_RE.finditer(text):
+        if m.group(0).startswith("NO") or re.search(r"iban[^\n]{0,12}$", text[max(0, m.start() - 20):m.start()], re.IGNORECASE):
+            continue
         if _ACCOUNT_CUE.search(text[max(0, m.start() - 45):m.start()].split("\n")[-1]):
-            accounts.append((m.start(), re.sub(r"\D", "", m.group(0).replace("NO", "", 1) if m.group(0).startswith("NO") else m.group(0))))
+            accounts.append((m.start(), re.sub(r"\D", "", m.group(0))))
     if len({v for _p, v in accounts}) < 2 or len(accounts) >= 4:
         return []  # a list of accounts is a list
     by_person: Dict[str, set] = {}

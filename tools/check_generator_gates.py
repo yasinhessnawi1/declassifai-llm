@@ -3626,8 +3626,9 @@ def second_reading_checks(taxonomy_index, clause_bank: dict, partition: dict, go
     acc = consistency.account_conflicts("Signe Skogen har kontonummer 2266.27.74786. Signe Skogen oppgir også kontonummer 0662.06.33125.", names)
     lst = consistency.account_conflicts("Signe Skogen har kontonummer 2266.27.74786. Hun har kontoene 0662.06.33125 og 1111.22.33333.", names)
     same = consistency.account_conflicts("Signe Skogen har kontonummer 2266.27.74786. Signe Skogen betaler til konto 2266 27 74786.", names)
-    report("consistency_one_account_per_person_unless_a_list_says_otherwise", len(acc) == 1 and not lst and not same,
-           f"two={[a['detail'] for a in acc]} listed_left_alone={not lst} same_account_left_alone={not same}")
+    iban = consistency.account_conflicts("Signe Skogen har kontonummer 2266.27.74786 med IBAN NO7349482146715. Signe Skogen oppgir IBAN: NO9386011117947.", names)
+    report("consistency_one_account_per_person_unless_a_list_says_otherwise", len(acc) == 1 and not lst and not same and not iban,
+           f"two={[a['detail'] for a in acc]} listed_left_alone={not lst} same_account_left_alone={not same} iban_not_compared={not iban}")
     org = consistency.org_number_conflicts("Alta Handel AS (960676157 MVA) skylder. Alta Handel AS, org.nr 943590710, er kreditor.")
     org_ok = consistency.org_number_conflicts("Alta Handel AS (960676157 MVA) skylder. Alta Handel AS, org.nr 960 676 157, er kreditor. "
                                               "Nordea Bank ASA har org.nr 123456789.")
