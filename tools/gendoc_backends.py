@@ -105,7 +105,7 @@ class GenerationBackend(abc.ABC):
 
 
 _MANIFEST_LINE_RE = re.compile(
-    r"^(VALUE|CLAUSE_SEEDED|CLAUSE_MARKED|NEGATIVE|SEED|META|REPAIR|MISSING|AUDIT|AUDIT_REPAIR|REMOVE|REWRITE|KEEP|RECALL"
+    r"^(VALUE|CLAUSE_SEEDED|CLAUSE_MARKED|NEGATIVE|SEED|META|REPAIR|MISSING|AUDIT|AUDIT_REPAIR|REMOVE|REWRITE|KEEP|RECALL|RESTATE"
     r"|SECTION|HEADING|LAST|CLAUSE|ROLE|AVOID|INSERT)\|(.*)$"
 )
 
@@ -121,6 +121,10 @@ AUDIT_CLOSE = "<<<SLUTT PÅ DOKUMENT>>>"
 # `MOCK_ELABORATION_CUE` is reported as unlabelled sensitive content and one
 # carrying `MOCK_FRAMING_CUE` as sensitive framing. No generated Norwegian
 # contains either, so a clean mock document audits clean.
+RESTATE_OPEN = "<<<DOKUMENT>>>"
+RESTATE_CLOSE = "<<<SLUTT PÅ DOKUMENT>>>"
+MOCK_RESTATE_CUE = "Som nevnt tidligere:"
+MOCK_RESTATE_BAD_CUE = "Ikke ordrett:"
 MOCK_ELABORATION_CUE = "og har difor eit vedvarande rusproblem"
 MOCK_FRAMING_CUE = "relevant for etterforskningen"
 # The mock's stand-in for the auditor's Task D (a sentence that contradicts another in the same document).
@@ -381,6 +385,8 @@ class MockBackend(GenerationBackend):
                 outputs.append(self._insert(prompt))
             elif "\nRECALL|1" in prompt:
                 outputs.append(self._recall(prompt))
+            elif "\nRESTATE|1" in prompt:
+                outputs.append(self._restate(prompt))
             elif "\nAUDIT|1" in prompt:
                 outputs.append(self._audit(prompt))
             elif "\nAUDIT_REPAIR|1" in prompt:
@@ -413,6 +419,28 @@ class MockBackend(GenerationBackend):
             span = string + " hos henne" if string == "migrene" else string
             lines.append(json.dumps({"type": etype, "span": span}, ensure_ascii=False))
         return "\n".join(lines) if lines else NOT_PII_REPLY
+
+    def _restate(self, prompt: str) -> str:
+        """Mock the targeted restatement check: one JSON line per clause.
+
+        A sentence `Som nevnt tidligere: X.` restates the first clause with the span `X`; a document holding
+        `usikker restatement` is one the mock cannot decide (`spans: null`); `Ikke ordrett: X.` answers with a
+        span that is not in the document. Every other clause has no restatement.
+        """
+        document = prompt.split(RESTATE_OPEN + "\n", 1)[1].split("\n" + RESTATE_CLOSE, 1)[0]
+        manifest = prompt.split(MANIFEST_SENTINEL, 1)[1]
+        n = sum(1 for line in manifest.splitlines() if line.startswith("CLAUSE|"))
+        first: Optional[List[str]] = []
+        cue = re.search(re.escape(MOCK_RESTATE_CUE) + r"\s*([^.\n]+)", document)
+        bad = re.search(re.escape(MOCK_RESTATE_BAD_CUE) + r"\s*([^.\n]+)", document)
+        if "usikker restatement" in document:
+            first = None
+        elif cue:
+            first = [cue.group(1).strip()]
+        elif bad:
+            first = [bad.group(1).strip() + " som ikke står i dokumentet"]
+        return "\n".join(json.dumps({"clause": i, "spans": first if i == 1 else []}, ensure_ascii=False)
+                         for i in range(1, n + 1))
 
     @staticmethod
     def _audited_document(prompt: str) -> str:

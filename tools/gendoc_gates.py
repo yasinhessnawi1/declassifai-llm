@@ -721,6 +721,8 @@ _AGE_SEX_NOUN_RE = re.compile(
 _GENDER_APPOSITIVE_RE = re.compile(
     r"\b[A-ZÆØÅ][\wæøå\-]+,[ \t]+(kvinne|mann)(?=[ \t]?[,.;)])"
     r"|\b(kvinne|mann)(?= på \d{1,3} år)"
+    r"|(?<=\()(kvinne|mann)(?=,[ \t]*\d{1,3} år)"
+    r"|(?<=[;,][ \t])(kvinne|mann)(?=,[ \t]*\d{1,3} år)"
 )
 
 
@@ -759,14 +761,14 @@ def sweep_ages(text: str, covered: List[Tuple[int, int]]) -> List[dict]:
     for m in _AGE_TITLE_RE.finditer(text):
         emit(m.start(1), m.end(1), "age_after_title", "AGE")
     for m in _GENDER_APPOSITIVE_RE.finditer(text):
-        group = 1 if m.group(1) else 2
+        group = next(g for g in (1, 2, 3, 4) if m.group(g))
         emit(m.start(group), m.end(group), "gender_appositive", "GENDER")
     return findings
 
 
 # A birth year printed after a birth cue is DATE_OF_BIRTH ("født 1985", "fødd i 2005", "f. 1964").
 _BIRTH_YEAR_RE = re.compile(
-    r"(?:(?<=\b[Ff]ødt )|(?<=\b[Ff]ødd )|(?<=\b[Ff]ødt i )|(?<=\b[Ff]ødd i )|(?<=\bf\. ))((?:19|20)\d{2})(?![\w/\-]|[.,]\d)"
+    r"(?:(?<=\b[Ff]ødt )|(?<=\b[Ff]ødd )|(?<=\b[Ff]ødde )|(?<=\b[Ff]ødt i )|(?<=\b[Ff]ødd i )|(?<=\b[Ff]ødde i )|(?<=\bf\. ))((?:19|20)\d{2})(?![\w/\-]|[.,]\d)"
 )
 
 

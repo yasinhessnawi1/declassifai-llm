@@ -204,7 +204,7 @@ import gendoc_review as review
 import gendoc_sections as sections_mod
 import gendoc_store as store_mod
 from gendoc_backends import DRAFT_CLOSE, DRAFT_OPEN, MANIFEST_SENTINEL, build_backend
-from validate_labels import load_types as validate_labels_load_types  # noqa: E402
+from validate_labels import load_types as validate_labels_load_types, validate_record  # noqa: E402
 
 MARKER_RE = re.compile(r"⟦([A-Z_]+):\s*(.*?)⟧", re.DOTALL)
 
@@ -2929,13 +2929,14 @@ class GenerationConfig:
     negative_ledger: Optional[NegativeLedger] = None
     sectioning: str = "auto"  # "auto", "off" or "always"; see gendoc_sections.needs_sections
     section_retries: int = 3  # generations per section: the first and two regenerations
-    section_join_redos: int = 2  # sections regenerated because the joined document failed
+    section_join_redos: int = 3  # sections regenerated because the joined document failed
     known_clause_texts: List[str] = field(default_factory=list)  # every literal clause text of the dataset's bank (G6)
     coherence_log: List[dict] = field(default_factory=list)  # one CoherenceReport.as_dict() per record that went on
     coherence_rejected: int = 0  # records `check_record_coherence` refused before any model call
     max_coherence_redraws: int = 5  # fresh samples tried for one attempt before giving up
     recall_tagger: Optional[object] = None  # a `gendoc_recall` tagger (RecallTagger / MockTagger); None: no recall auditor
     recall_max_new_tokens: int = 320
+    restatement_check: bool = False  # G19_restatement: one targeted model call per document (the CLI turns it on)
     insert_repair: bool = True  # a section missing exactly one value gets that value inserted in a sentence of its own
     insert_max_new_tokens: int = 110
     recall_types: List[str] = field(default_factory=list)  # the type names `validate_labels` allows
@@ -2999,6 +3000,10 @@ class DocState:
     recall_tagger_seconds: float = 0.0
     recall_llm_seconds: float = 0.0
     recall_added: List[Tuple[str, str]] = field(default_factory=list)  # `(type, span)` the auditor labelled
+    restate: Optional[dict] = None  # the targeted restatement check in flight (clauses asked about)
+    restate_log: Optional[dict] = None  # what the check asked, answered and added (kept for the metadata)
+    restate_added: List[Tuple[str, str]] = field(default_factory=list)  # `(type, span)` the check labelled
+    restate_seconds: float = 0.0
 
 
 def _doc_seed(base_seed: int, idx: int, attempt: int) -> int:
@@ -3036,6 +3041,10 @@ def new_attempt_record(state: DocState, base_seed: int, taxonomy_index: Dict[str
     state.recall = None
     state.recall_log = None
     state.recall_added = []
+    state.restate = None
+    state.restate_log = None
+    state.restate_added = []
+    state.restate_seconds = 0.0
     state.meta_removed = {}
     state.section_plan = None
     state.queued = set()
@@ -3081,6 +3090,19 @@ def _date_of_birth_forms(person: Person) -> Set[str]:
         f"{d.day:02d}.{d.month:02d}.{d.year}", f"{d.day}.{d.month}.{d.year}",
         f"{d.day:02d}.{d.month:02d}.{d.year % 100:02d}", f"{d.day}. {_MONTHS_NB[d.month - 1]} {d.year}",
     }
+
+
+def _conventions_after_additions(text: str, output: Dict[str, List[str]], types: Sequence[str]) -> Dict[str, List[str]]:
+    """Apply the label conventions again to the labels a later pass added (the auditor's, the restatement check's).
+
+    Those spans come in after `evaluate_candidate` applied the conventions, so a `45 år` the auditor wrote is
+    not yet `45 år gammel`. The result is used only when it still validates.
+    """
+    new, _changes, _problems = review.apply_conventions(text, output)
+    new = _prune_redundant_nested(text, new)
+    if validate_record({"text_input": text, "output": new}, list(types)):
+        return output
+    return new
 
 
 def _prune_redundant_nested(text: str, output: Dict[str, List[str]]) -> Dict[str, List[str]]:
@@ -3512,6 +3534,18 @@ def evaluate_candidate(
         return fail("G18_label_convention", convention_problems)
     output = _drop_absorbed_spans(clean_text, output, agency_names)
     output = _prune_redundant_nested(clean_text, output)
+    # G19: one current spouse, one account per person, one number per company, a table cell of the type its
+    # header names, no other script, no English words. The names are every labelled person, the ones the model
+    # invented included.
+    names_all = list(dict.fromkeys([p.person.full_name for p in record.parties] + output.get("PERSON", [])))
+    conflicts_p5 = consistency.text_checks(clean_text, names_all)
+    if conflicts_p5:
+        return fail("G19_consistency", conflicts_p5)
+    # G20: gates on the finished labels: no clause label inside a denial (B15), INSURANCE_NUMBER only beside an
+    # insurance word, no two names run together into one PERSON.
+    label_defects = review.label_gate_defects(clean_text, output)
+    if label_defects:
+        return fail("G20_label_gate", label_defects)
 
     state.gate_log.append({**stage_tag, "stage": "accepted", "ok": True,
                            "g7_findings": g7_findings, "g7_policy": config.g7_policy,
@@ -3906,7 +3940,70 @@ def run_generation(
             _after_audit(st)
 
     def _after_audit(st: DocState) -> None:
-        """The audit is clean: run the recall auditor if there is one, else the document is done.
+        """The audit is clean: the targeted restatement check, then the recall auditor, then the document is done.
+
+        The restatement check is one model call per document that asks, for every planned clause, whether
+        another sentence states it again; `_decide_restatement` labels what the model writes.
+        """
+        if config.restatement_check:
+            clauses = recall.restatement_clauses(
+                st.result["output"], [(pv.type, pv.value) for pv in st.record.planned if pv.value])
+            if clauses:
+                st.restate = {"clauses": clauses}
+                queue.appendleft((st, "restate", None))
+                return
+        _start_recall(st)
+
+    def _decide_restatement(st: DocState, reply: str) -> None:
+        """The restatement reply is in: label the spans it wrote, or reject the document (G19_restatement)."""
+        info = st.restate
+        text = st.result["text"]
+        protected = [iv for neg in st.record.planted_negatives for iv in review.occurrences(text, neg.found)]
+        verdict = recall.decide_restatement(text, st.result["output"], info["clauses"], reply, sorted(taxonomy_index),
+                                            config.recall_types or sorted(taxonomy_index), protected)
+        st.restate_log = {"clauses": len(info["clauses"]), "llm_seconds": round(st.restate_seconds, 2),
+                          "added": [{"type": a["type"], "span": a["span"], "clause": a["clause"],
+                                     "sentence": a["sentence"]} for a in verdict["added"]],
+                          "problems": verdict["problems"]}
+        st.restate = None
+        stats["restatement_checks"] += 1
+        stats["restatement_clauses"] += len(info["clauses"])
+        if not verdict["ok"]:
+            stats["restatement_rejections"] += 1
+            st.gate_log.append({"attempt": st.attempt, "repair": st.repairs, "stage": "G19_restatement", "ok": False,
+                                "detail": verdict["problems"]})
+            _fail_after_accept(st, "G19_restatement", [x for p in verdict["problems"] for x in (p.get("span"), p.get("clause")) if x])
+            return
+        stats["restatement_spans_added"] += len(verdict["added"])
+        if verdict["added"]:
+            stats["restatement_docs_with_additions"] += 1
+            st.result["output"] = _conventions_after_additions(text, verdict["output"], config.recall_types or sorted(taxonomy_index))
+            st.restate_added = [(a["type"], a["span"]) for a in verdict["added"]]
+            st.gate_log.append({"attempt": st.attempt, "repair": st.repairs, "stage": "restatement_added", "ok": True,
+                                "detail": [{"type": a["type"], "span": a["span"]} for a in verdict["added"]]})
+        _start_recall(st)
+
+    def _fail_after_accept(st: DocState, reason: str, needles: Sequence[str]) -> None:
+        """A gate that runs after a document was accepted rejected it.
+
+        A sectioned document redoes the one section that holds the text the gate points at (as a failure of the
+        joined document does); anything else, or a section out of attempts, is a new record.
+        """
+        plan = st.section_plan
+        if plan is not None and plan.redos_after_join < config.section_join_redos:
+            texts = [s_.text for s_ in plan.sections]
+            k = next((i for needle in needles for i, t in enumerate(texts) if needle and needle[:60] in t), None)
+            if k is not None and plan.sections[k].attempts < config.section_retries:
+                plan.redos_after_join += 1
+                stats["join_redos"] += 1
+                _purge(st)
+                st.result = None
+                if _redo_section(st, k, reason):
+                    return
+        _retry_or_give_up(st, reason)
+
+    def _start_recall(st: DocState) -> None:
+        """Run the recall auditor if there is one, else the document is done.
 
         The tagger reads the accepted text on the CPU, here and now; every sentence holding a prediction
         that no label covers becomes a `recall` job for the model. The document is finalised when
@@ -3949,12 +4046,12 @@ def run_generation(
             stats["recall_rejections"] += 1
             st.gate_log.append({"attempt": st.attempt, "repair": st.repairs, "stage": "G19_recall", "ok": False,
                                 "detail": verdict["problems"]})
-            _retry_or_give_up(st, "G19_recall")
+            _fail_after_accept(st, "G19_recall", [x for p in verdict["problems"] for x in (p.get("span"), p.get("sentence")) if x])
             return
         stats["recall_spans_added"] += len(verdict["added"])
         if verdict["added"]:
             stats["recall_docs_with_additions"] += 1
-            st.result["output"] = verdict["output"]
+            st.result["output"] = _conventions_after_additions(text, verdict["output"], config.recall_types or sorted(taxonomy_index))
             st.recall_added = [(a["type"], a["span"]) for a in verdict["added"]]
             st.gate_log.append({"attempt": st.attempt, "repair": st.repairs, "stage": "recall_added", "ok": True,
                                 "detail": [{"type": a["type"], "span": a["span"]} for a in verdict["added"]]})
@@ -4041,6 +4138,17 @@ def run_generation(
             return containing(str(detail[0].get("value", "")))
         if stage == "G3_name_collision" and isinstance(detail, list) and detail:
             return containing(str(detail[0]))
+        if stage == "G18_restatement" and isinstance(detail, list) and detail:
+            return containing(detail[0].get("sentence", "")[:60])
+        if stage in ("G18_record_defect", "G19_consistency", "G20_label_gate") and isinstance(detail, list) and detail:
+            for item in detail:
+                if not isinstance(item, dict):
+                    continue
+                for key in ("quote", "match", "paragraph"):
+                    k = containing(str(item.get(key) or "")[:60])
+                    if k is not None:
+                        return k
+            return None
         if stage == "G13_tabular":
             return max(range(len(texts)), key=lambda i: sum(
                 1 for line in texts[i].split("\n")
@@ -4103,6 +4211,11 @@ def run_generation(
                              if pv.value_kind == "clause" and pv.value],
                     negatives=[(neg.type, neg.found) for neg in st.record.planted_negatives]))
                 budgets.append(config.audit_max_new_tokens)
+            elif kind == "restate":
+                clauses = st.restate["clauses"]
+                prompts.append(recall.build_restatement_prompt(st.result["text"], clauses, sorted(taxonomy_index),
+                                                               st.record.doc_seed))
+                budgets.append(min(1400, recall.RESTATE_TOKENS_BASE + recall.RESTATE_TOKENS_PER_CLAUSE * len(clauses)))
             elif kind == "recall":
                 cand = st.recall["candidates"][payload]
                 text = st.result["text"]
@@ -4130,7 +4243,7 @@ def run_generation(
             "fresh": config.temperature, "repair": config.repair_temperature,
             "section": config.temperature, "section_repair": config.repair_temperature,
             "section_insert": config.repair_temperature, "section_audit_repair": config.repair_temperature,
-            "audit": 0.0, "audit_repair": config.repair_temperature, "recall": 0.0,
+            "audit": 0.0, "audit_repair": config.repair_temperature, "recall": 0.0, "restate": 0.0,
         }[kind]
         if before_generate is not None:
             before_generate(kind, len(jobs))
@@ -4151,6 +4264,13 @@ def run_generation(
             if kind == "section_audit_repair" and (
                     payload[2] != st.attempt or (st.result is not None and not st.result.get("accepted"))):
                 continue  # the document was given a new record, or given up, since this job was queued
+            if kind == "restate":
+                if st.restate is None or st.result is None or not st.result.get("accepted"):
+                    continue  # the document was given a new record, or given up, since this job was queued
+                st.restate_seconds += share
+                stats["restatement_seconds"] += share
+                _decide_restatement(st, text if finished else "")
+                continue
             if kind == "recall":
                 if st.recall is None or st.result is None or not st.result.get("accepted"):
                     continue  # the document was given a new record, or given up, since this job was queued
@@ -5322,8 +5442,9 @@ def accepted_lines(st: DocState, mode: dataset_mod.DatasetMode, strategy: str) -
         "date_time_extensions": result.get("date_time_extensions", {}),
         "g7_labelled": result["g7_labelled"],
         "provenance": recall.provenance(output, [(pv.type, pv.value) for pv in rec.planned if pv.value],
-                                        st.recall_added),
+                                        st.recall_added, st.restate_added),
         "recall": st.recall_log,
+        "restatement": st.restate_log,
         "gate_log": st.gate_log, "tier_a_findings": result["tier_a_findings"],
         "seeded_clause_literals": _seeded_clause_literals(rec),
         "state_stats": state_stats(st),
@@ -5533,6 +5654,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="after every other gate, read the accepted text with the CPU span tagger and let the "
                              "generator's own model decide each sentence the tagger flags and no label covers "
                              "(gate G19_recall); --no-recall-auditor skips it")
+    parser.add_argument("--restatement-check", action=argparse.BooleanOptionalAction, default=True,
+                        help="after the audit, ask the generator's model once per document whether another sentence "
+                             "states each planned clause again and label what it writes (gate G19_restatement); "
+                             "--no-restatement-check skips it")
     parser.add_argument("--recall-tagger", default=None, metavar="PATH",
                         help="tagger checkpoint directory for the recall auditor (default: "
                              "models/tagger_norbert3_small_d2_2); `mock` selects the harness's stand-in")
@@ -5632,6 +5757,7 @@ def make_config(args: argparse.Namespace, ctx: RunContext) -> GenerationConfig:
         g7_policy=args.g7_policy, batch_size=args.batch_size, max_repairs=args.max_repairs,
         audit=args.audit, max_audit_repairs=args.max_audit_repairs, nynorsk_gate=args.nynorsk_gate,
         recall_types=validate_labels_load_types(ctx.types_config_path),
+        restatement_check=getattr(args, "restatement_check", True),
         dataset=args.dataset, difficulty_weights=ctx.mode.difficulty_weights,
         negative_bank=ctx.negative_bank, negative_cap=args.negative_cap, sectioning=args.sectioning,
         section_retries=args.section_retries,
@@ -5829,6 +5955,26 @@ def build_report(args: argparse.Namespace, ctx: RunContext, plans: List[DocPlan]
                                    1 for d in discarded_records
                                    if any(e["stage"] == "G19_recall" and not e.get("ok") for e in d["gate_log"])),
                                "clause_bank_repetition": clause_repetition_report(accepted)},
+        "G19_restatement_check": {
+            "enabled": bool(getattr(args, "restatement_check", False)),
+            "documents_asked": sum(1 for _l, m in store.accepted if m.get("restatement")),
+            "clauses_asked": sum((m.get("restatement") or {}).get("clauses", 0) for _l, m in store.accepted),
+            "spans_added": sum(len((m.get("restatement") or {}).get("added", [])) for _l, m in store.accepted),
+            "documents_with_additions": sum(1 for _l, m in store.accepted if (m.get("restatement") or {}).get("added")),
+            "llm_seconds": round(sum((m.get("restatement") or {}).get("llm_seconds", 0.0) for _l, m in store.accepted), 1),
+            "llm_seconds_per_accepted_document": round(
+                sum((m.get("restatement") or {}).get("llm_seconds", 0.0) for _l, m in store.accepted)
+                / max(1, len(store.accepted)), 2),
+            "rejections_in_failure_stages": sum(
+                1 for st in states for e in st.gate_log if not e.get("ok") and e.get("stage") == "G19_restatement"),
+            "rejections_by_problem": dict(collections.Counter(
+                p.get("code", "?") for st in states for e in st.gate_log
+                if not e.get("ok") and e.get("stage") == "G19_restatement" for p in e["detail"]))},
+        "G20_label_gate": {"rejections_in_failure_stages": sum(
+            1 for st in states for e in st.gate_log if not e.get("ok") and e.get("stage") == "G20_label_gate"),
+            "by_code": dict(collections.Counter(
+                f.get("code", "?") for st in states for e in st.gate_log
+                if not e.get("ok") and e.get("stage") == "G20_label_gate" for f in e["detail"]))},
         "G19_consistency": {"rejections_in_failure_stages": sum(
             1 for st in states for e in st.gate_log if not e.get("ok") and e.get("stage") == "G19_consistency"),
             "by_code": dict(collections.Counter(

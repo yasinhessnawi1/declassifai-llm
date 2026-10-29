@@ -101,7 +101,8 @@ import gendoc_sections as sections_mod  # noqa: E402
 import generate_documents as gen  # noqa: E402
 import gendoc_store as store_mod  # noqa: E402
 from gendoc_backends import (  # noqa: E402
-    MANIFEST_SENTINEL, MOCK_ELABORATION_CUE, MOCK_FRAMING_CUE, MockBackend, model_visible,
+    MANIFEST_SENTINEL, MOCK_ELABORATION_CUE, MOCK_FRAMING_CUE, MOCK_RESTATE_BAD_CUE, MOCK_RESTATE_CUE, MockBackend,
+    model_visible,
 )
 
 BASE_SEED = 7
@@ -1380,7 +1381,7 @@ def section_unit_checks(taxonomy_index, clause_bank, partition) -> bool:
     report("at_most_7_items_per_section", not over_cap, f"over_cap={over_cap[:3]}")
     report("headings_neutral_and_in_form", not bad_heading and not wrong_form,
            f"category={bad_heading[:2]} wrong_form={wrong_form[:2]}")
-    report("sections_3_to_8", min(seen_sections) >= 3 and max(seen_sections) <= sections_mod.MAX_SECTIONS,
+    report("sections_3_to_8", min(seen_sections) >= 3 and max(seen_sections) <= sections_mod.CASE_FILE_MAX_SECTIONS,
            f"min={min(seen_sections)} max={max(seen_sections)} mean_load_spread={sum(shares) / len(shares):.1f}")
 
     # The prompt of section k carries only section k's values, the text before it, its
@@ -3390,6 +3391,421 @@ def recall_and_consistency_checks(taxonomy_index, clause_bank: dict, partition: 
     return ok
 
 
+
+def validate_record_violations(text: str, output: dict, types) -> list:
+    """`validate_labels` violations of one record (empty: valid)."""
+    from validate_labels import validate_record
+    return validate_record({"text_input": text, "output": output}, list(types))
+
+
+class _ReadingTwoMock(MockBackend):
+    """Adds one corruption to the first generation of each of the first `documents` documents .
+
+    The kinds: the restatement check's (`restate_span` a sentence that says a planned clause again,
+    `restate_undecided`, `restate_not_verbatim`) and the new gates' (`spouses` two current spouses,
+    `non_latin`, `english`, `deny_context` a planned clause repeated inside `ikkje er hevdet at`,
+    `merged_names` two names written as one, `restate_refused_section` a restating sentence the normaliser refuses,
+    written into the first section of a sectioned document).
+    """
+
+    def __init__(self, kind: str, documents: int) -> None:
+        self.kind = kind
+        self.documents = documents
+        self.calls = 0
+        self.restate_calls = 0
+        self.section_fired = False
+
+    def generate(self, prompts, **kwargs):
+        outputs = super().generate(prompts, **kwargs)
+        self.restate_calls += sum("\nRESTATE|1" in p for p in prompts)
+        for i, prompt in enumerate(prompts):
+            if (self.kind == "restate_refused_section" and "\nSECTION|" in prompt and "\nREPAIR|" not in prompt
+                    and not self.section_fired):
+                self.section_fired = True
+                outputs[i] = outputs[i].rstrip() + f" {MOCK_RESTATE_CUE} ble pågrepet av en patrulje, og den er avsluttet."
+                continue
+            if any(tag in prompt for tag in ("\nAUDIT|1", "\nAUDIT_REPAIR|1", "\nREPAIR|", "\nSECTION|",
+                                              "\nINSERT|1", "\nRECALL|1", "\nRESTATE|1")):
+                continue
+            self.calls += 1
+            if self.calls > self.documents:
+                continue
+            people = [line.split("|", 2)[2] for line in _manifest(prompt).splitlines() if line.startswith("VALUE|PERSON|")]
+            clauses = [line.split("|", 2)[2] for line in _manifest(prompt).splitlines() if line.startswith("CLAUSE_SEEDED|")]
+            text = outputs[i].rstrip()
+            kind = self.kind
+            if kind == "restate_span":
+                text += f" {MOCK_RESTATE_CUE} ble pågrepet av en patrulje."
+            elif kind == "restate_undecided":
+                text += " Dette er usikker restatement."
+            elif kind == "restate_not_verbatim":
+                text += f" {MOCK_RESTATE_BAD_CUE} ble pågrepet av en patrulje."
+            elif kind == "spouses" and people:
+                text += f" {people[0]} er gift med Kari Hansen. Ektefellen Per Olsen møtte opp."
+            elif kind == "non_latin":
+                text += " Reglene for 数据处理 gjelder her."
+            elif kind == "english":
+                text += " Svaret må komme within tre veker."
+            elif kind == "deny_context" and clauses:
+                text += f" Det er ikkje hevdet at {clauses[0]}."
+            elif kind == "merged_names":
+                text += " Hanna Halvorsrud kom. Åse Vaage kom. Hanna Halvorsrud Åse Vaage skrev under."
+            outputs[i] = text
+        return outputs
+
+
+def second_reading_checks(taxonomy_index, clause_bank: dict, partition: dict, gold_glob: str) -> bool:
+    """The second reading of the benchmark: auditor spans, the targeted restatement check, sweeps, label and consistency gates."""
+    import datetime
+    ok = True
+
+    def report(name: str, passed: bool, detail: str) -> None:
+        nonlocal ok
+        ok &= bool(passed)
+        print(f"{'PASS' if passed else 'FAIL'} reading2 {name:<52} {detail}")
+
+    types_all = sorted(taxonomy_index)
+
+    # -- 1. auditor spans go through the clause-start normaliser -----------------------------------------------
+    norm = review.normalise_auditor_span
+    cut = {
+        ("CRIMINAL", "at Hanna Rørvik har en domfellelse for bedrageri fra 2018"): "domfellelse for bedrageri fra 2018",
+        ("FINANCIAL", "en utestående fordring på 40 000 kr som ikke er betalt"): "utestående fordring på 40 000 kr som ikke er betalt",
+        ("EMPLOYMENT", "en stabil stilling i offentlig sektor"): "stabil stilling i offentlig sektor",
+        ("FAMILY_RELATION", "et felles barn fra 2016"): "felles barn fra 2016",
+        ("CRIMINAL", "funne at det ligg grunn til mistanke om ulovleg aktivitet knytt til Selam Kidane"):
+            "mistanke om ulovleg aktivitet knytt til Selam Kidane",
+        ("HEALTH", "hunden er underernært"): "underernært",
+    }
+    got = {k: norm(k[0], k[1])[1] for k in cut}
+    report("auditor_span_is_cut_at_the_fact_b1_b2_b10", got == cut, f"cut={sum(got[k] == cut[k] for k in cut)}/{len(cut)}")
+    whole = ("Beløpet på 40 000 kr er utestående hos Alta Handel AS, og det foreligger ingen godkjente avtaler om "
+             "fordringsreduksjon.")
+    refused = {
+        ("FINANCIAL", whole): "final_period",
+        ("FINANCIAL", whole.rstrip(".")): "second_clause",
+        ("BEHAVIORAL_PATTERN", "oppførsel mot kolleger, herunder vitnet Trine Amundsen, har gjort dette umulig i praksis"): "second_clause",
+        ("EMPLOYMENT", "Kontaktperson hos arbeidsgjevar"): "form_label_role",
+        ("FINANCIAL", "beløpet på 40 000 kr er utestående hos Alta Handel AS uten godkjent redusering"): "own_subject_and_verb",
+    }
+    why = {k: norm(k[0], k[1])[2] for k in refused}
+    report("auditor_span_whole_sentence_second_clause_final_period_are_refused",
+           all(norm(k[0], k[1])[1] is None for k in refused) and why == refused, f"reasons={sorted(set(why.values()))}")
+    sentence = "Kravet fra Alta Handel AS på 40 000 kr er fortsatt utestående hos oss."
+    report("auditor_span_that_is_the_whole_sentence_is_refused",
+           norm("FINANCIAL", sentence.rstrip("."), sentence)[1:] == (None, "whole_sentence")
+           and norm("FINANCIAL", "fortsatt utestående hos oss", sentence)[1] == "fortsatt utestående hos oss"
+           and norm("FINANCIAL", "beløpet er utestående", "Saken viser at beløpet er utestående.")[1] == "utestående",
+           "sentence-long span refused, a clause kept, a short subject cut with its verb")
+    keep = [("FINANCIAL", "utestående gjeld på 40 000 kr"), ("FINANCIAL", "ikkje betalt kravet i tide"),
+            ("FAMILY_RELATION", "ektefelle til henne"), ("HEALTH", "Astma som har forverra seg det siste halvåret"),
+            ("BEHAVIORAL_PATTERN", "Herman Aaberg har ved flere anledninger oppsøkt fornærmedes bolig om natten"),
+            ("BEHAVIORAL_PATTERN", "eieren, Per-Gunnar Holmsen, har slått hunden ved flere anledninger"),
+            ("CRIMINAL", "tidligere dømt for bedrageri i 2010 (sak nr. TOSLO-2010-12345)"), ("PERSON", "Hanna Rørvik")]
+    report("auditor_span_correct_spans_are_left_alone", all(norm(t, x)[1] == x for t, x in keep), f"left_alone={len(keep)}")
+    cand = {"sentence": "Det framgår at Hanna Rørvik har en domfellelse for bedrageri fra 2018.", "index": 0,
+            "predicted": [{"type": "CRIMINAL", "string": "domfellelse"}]}
+    text_ = cand["sentence"]
+    bad = recall.decide(text_, {}, [cand], ['{"type": "CRIMINAL", "span": "at Hanna Rørvik har en domfellelse for bedrageri fra 2018"}'],
+                        types_all, types_all)
+    good = recall.decide(text_, {}, [cand], ['{"type": "CRIMINAL", "span": "Det framgår at Hanna Rørvik har en domfellelse for bedrageri fra 2018."}'],
+                         types_all, types_all)
+    report("recall_decide_writes_the_normalised_span_and_refuses_a_whole_sentence",
+           bad["ok"] and bad["output"] == {"CRIMINAL": ["domfellelse for bedrageri fra 2018"]}
+           and not good["ok"] and good["problems"][0]["code"] == "auditor_span_refused",
+           f"normalised={bad['output']} refused={[p.get('why') for p in good['problems']]}")
+    gold_docs = []
+    for path in sorted(glob.glob(gold_glob)):
+        gold_docs += [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
+    n_spans = n_refused = 0
+    for d in gold_docs:
+        for etype, spans in d["output"].items():
+            if etype in review.CLAUSE_TYPES:
+                for sp in spans:
+                    n_spans += 1
+                    n_refused += norm(etype, sp, review._sentence_containing(d["text_input"], sp))[1] is None
+    report("auditor_normaliser_refuses_few_gold_clause_spans", n_spans > 1000 and n_refused / max(1, n_spans) <= 0.03,
+           f"gold_clause_spans={n_spans} refused={n_refused} ({100 * n_refused / max(1, n_spans):.1f} %), gold spans are not auditor spans")
+
+    # -- 2. the targeted restatement check -------------------------------------------------------------------
+    t2 = "Han ble dømt for bedrageri i 2018. Han har en økonomisk gjeld. Som nevnt tidligere: ble pågrepet av en patrulje."
+    clauses = [("CRIMINAL", "dømt for bedrageri i 2018")]
+    prompt = recall.build_restatement_prompt(t2, clauses, types_all, 7)
+    visible = model_visible(prompt)
+    report("restatement_prompt_is_one_call_with_the_document_the_clauses_and_the_rules",
+           t2 in visible and "1. CRIMINAL: «dømt for bedrageri i 2018»" in visible and "B1 — Start at the predicate" in visible
+           and "B6" not in visible[:0] and "RESTATE|1" in prompt and "RESTATE|1" not in visible and len(visible) < 14000,
+           f"prompt_chars={len(visible)}")
+    parsed = {r: recall.parse_restatement_reply(r, 2) for r in (
+        '{"clause": 1, "spans": ["x"]}\n{"clause": 2, "spans": []}', '{"clause": 1, "spans": []}',
+        '{"clause": 1, "spans": null}\n{"clause": 2, "spans": []}', "Jeg vet ikke", '```json\n{"clause": 1, "spans": []}\n{"clause": 2, "spans": []}\n```')}
+    report("restatement_reply_parser_marks_a_missing_or_null_answer_undecided",
+           [bool(v["problems"]) for v in parsed.values()] == [False, True, True, True, False], f"problems={[len(v['problems']) for v in parsed.values()]}")
+
+    def rest(reply, text=t2, out=None, cl=clauses):
+        return recall.decide_restatement(text, out if out is not None else {"CRIMINAL": ["dømt for bedrageri i 2018"]}, cl, reply,
+                                         types_all, types_all)
+    res = rest('{"clause": 1, "spans": ["ble pågrepet av en patrulje"]}')
+    report("restatement_span_is_labelled_under_the_clauses_type_after_the_normaliser",
+           res["ok"] and res["output"]["CRIMINAL"] == ["dømt for bedrageri i 2018", "pågrepet av en patrulje"]
+           and res["added"][0]["type"] == "CRIMINAL", f"output={res['output']}")
+    for name, reply, code in (("not_verbatim", '{"clause": 1, "spans": ["ble tatt av politiet"]}', "not_verbatim"),
+                              ("undecided", '{"clause": 1, "spans": null}', "undecided"),
+                              ("no_answer", "", "undecided"),
+                              ("whole_sentence", '{"clause": 1, "spans": ["Som nevnt tidligere: ble pågrepet av en patrulje."]}', "restatement_span_refused")):
+        r_ = rest(reply)
+        report(f"restatement_{name}_rejects_the_document", not r_["ok"] and r_["problems"][0]["code"] == code and r_["added"] == [],
+               f"problems={[p['code'] for p in r_['problems']]}")
+    same = rest('{"clause": 1, "spans": ["dømt for bedrageri i 2018"]}')
+    report("restatement_that_names_the_clause_itself_is_no_addition", same["ok"] and same["added"] == [], f"added={same['added']}")
+    prov = recall.provenance({"CRIMINAL": ["a", "b"]}, [("CRIMINAL", "a")], [], [("CRIMINAL", "b")])
+    plain = recall.provenance({"CRIMINAL": ["a"]}, [("CRIMINAL", "a")], [])
+    report("restatement_additions_have_their_own_provenance", prov["restatement"] == {"CRIMINAL": ["b"]} and "restatement" not in plain,
+           f"provenance={prov}")
+    parser = gen.build_parser()
+    a0, a1 = (parser.parse_args(["--out", "x"] + extra) for extra in ([], ["--no-restatement-check"]))
+    report("restatement_flags", a0.restatement_check is True and a1.restatement_check is False, f"default={a0.restatement_check} off={a1.restatement_check}")
+
+    # -- 3. the sweeps ----------------------------------------------------------------------------------------
+    text = ("Kari Nilsen er sykepleier på Haukeland Universitetssjukehus. Hun er ansatt hos Havørn Handel AS. "
+            "Spesialist Dag Brekke leste saken. Asbjørn Ødegård, spesialist, kom. Anna Vik (kvinne, 57 år) og Bo Vik (mann, 49 år) bor her. "
+            "Hun bor hos sin mann, og en mann kom. Barnet fødde 2010. Saksnummer: 2025/GEN/001\n"
+            "Saksnummer:\n2024/55\nSaksnummer: -\nSaksnummer:\n\nDette er det.")
+    out = {"PERSON": ["Kari Nilsen", "Dag Brekke", "Asbjørn Ødegård", "Anna Vik", "Bo Vik"],
+           "EMPLOYMENT": ["sykepleier på Haukeland Universitetssjukehus", "ansatt hos Havørn Handel AS"],
+           "ORGANIZATION": ["Havørn Handel AS"], "AGE": ["57 år", "49 år"], "GENDER": ["mann"]}
+    new, changes, _p = review.apply_conventions(text, out)
+    report("sweep_a_nested_employer_that_is_not_as_shaped_is_organization",
+           "Haukeland Universitetssjukehus" in new.get("ORGANIZATION", []) and "Havørn Handel AS" in new["ORGANIZATION"],
+           f"organisations={new.get('ORGANIZATION')}")
+    roles = [(f["match"], f["action"]) for f in gates.sweep_unplanned_roles(
+        text, ["Dag Brekke", "Asbjørn Ødegård"], genres_mod.professional_lexicon(), [], [])]
+    report("sweep_spesialist_is_a_role_word", ("Spesialist", "label") in roles and ("spesialist", "label") in roles, f"roles={roles}")
+    ages = [(f["match"], f["label_type"]) for f in gates.sweep_ages(text, [])]
+    gender_text = "Anna Vik (kvinne, 57 år) og Bo Vik (mann, 49 år)."
+    gen_found = [f["match"] for f in gates.sweep_ages(gender_text, []) if f["label_type"] == "GENDER"]
+    report("sweep_gender_in_parentheses_before_the_age", gen_found == ["kvinne", "mann"], f"gender={gen_found}")
+    kin = [f["match"] for f in review.sweep_bare_kin("Hun bor hos sin mann, og sin kone kom. En mann kom. Mannen ringte.", [])]
+    report("sweep_sin_mann_and_sin_kone_are_family_relation_a_bare_mann_is_not", "sin mann" in kin and "sin kone" in kin and "mann" not in kin
+           and "En mann" not in kin, f"kin={kin}")
+    births = [f["match"] for f in gates.sweep_birth_years("Barnet fødde 2010, eit anna er født 1985 og fødd i 2001.", [])]
+    report("sweep_fodde_year_is_date_of_birth", births == ["2010", "1985", "2001"], f"years={births}")
+    cases = [f["match"] for f in review.sweep_case_numbers(text, [])]
+    report("sweep_value_under_a_saksnummer_label_is_case_number_b41", cases == ["2025/GEN/001", "2024/55"],
+           f"values={cases} (`-`, an empty value and a value with no digit are left alone)")
+
+    # -- 4. label gates ---------------------------------------------------------------------------------------------
+    deny = "Det er ikkje hevdet at Aurora Ottesen har fleire gonger møtt for seint. Ho kom i tide."
+    new_d, ch_d, _p = review.apply_conventions(deny, {"PERSON": ["Aurora Ottesen"],
+                                                      "BEHAVIORAL_PATTERN": ["Aurora Ottesen har fleire gonger møtt for seint"]})
+    mixed = ("Aurora Ottesen har fleire gonger møtt for seint. Det er ikkje hevdet at Aurora Ottesen har fleire gonger møtt for seint.")
+    mixed_defects = review.label_gate_defects(mixed, {"PERSON": ["Aurora Ottesen"], "BEHAVIORAL_PATTERN": ["Aurora Ottesen har fleire gonger møtt for seint"]})
+    report("gate_deny_context_b15",
+           "BEHAVIORAL_PATTERN" not in new_d and any(c["rule"] == "absence_is_not_a_finding" for c in ch_d)
+           and [d["code"] for d in mixed_defects] == ["label_in_deny_context"],
+           f"all_inside_removed=True mixed_gate={[d['code'] for d in mixed_defects]}")
+    ins = review.label_gate_defects("Forsikringsnummer 2018-607294 gjelder.", {"INSURANCE_NUMBER": ["2018-607294"]})
+    ins_bad = review.label_gate_defects("Vedtakets referansenummer 2018-607294 gjelder.", {"INSURANCE_NUMBER": ["2018-607294"]})
+    ins_none = review.label_gate_defects("Tallet 2018-607294 står her.", {"INSURANCE_NUMBER": ["2018-607294"]})
+    report("gate_insurance_number_only_under_an_insurance_cue",
+           not ins and ins_bad[0]["retype"] == "CASE_NUMBER" and ins_none[0]["retype"] is None, f"cued={len(ins)} case_cue_retype={ins_bad[0]['retype']}")
+    merged = review.label_gate_defects(
+        "Hanna Halvorsrud kom. Åse Vaage kom. Hanna Halvorsrud Åse Vaage skrev.",
+        {"PERSON": ["Hanna Halvorsrud", "Åse Vaage", "Hanna Halvorsrud Åse Vaage"]})
+    fine = review.label_gate_defects("Hanna Halvorsrud Åse Vaage skrev.", {"PERSON": ["Ola Nordmann Hansen Berg"]})
+    report("gate_merged_adjacent_person_names", [d["code"] for d in merged] == ["merged_person_names"] and not fine,
+           f"found={[d.get('parts') for d in merged]}")
+
+    # -- 5. consistency ----------------------------------------------------------------------------------------------
+    names = ["Rana Darwish", "Sandra Skare", "Khaled Khalil", "Signe Skogen", "Alta Handel"]
+    sp = consistency.spouse_conflicts("Rana Darwish er 55 år og nyleg gift med Sandra Skare. Ektefellen, Khaled Khalil, møtte opp.", names)
+    ok_sp = consistency.spouse_conflicts("Rana Darwish er gift med Sandra Skare. Sandra Skare er gift med Rana Darwish. "
+                                         "Tidligere ektefelle Khaled Khalil bor i Bergen. Rana Darwish er skilt fra Khaled Khalil.", names)
+    report("consistency_one_current_spouse", len(sp) == 1 and sp[0]["code"] == "two_current_spouses" and not ok_sp,
+           f"found={[s['detail'] for s in sp]} former_and_mutual_left_alone={not ok_sp}")
+    acc = consistency.account_conflicts("Signe Skogen har kontonummer 2266.27.74786. Signe Skogen oppgir også kontonummer 0662.06.33125.", names)
+    lst = consistency.account_conflicts("Signe Skogen har kontonummer 2266.27.74786. Hun har kontoene 0662.06.33125 og 1111.22.33333.", names)
+    same = consistency.account_conflicts("Signe Skogen har kontonummer 2266.27.74786. Signe Skogen betaler til konto 2266 27 74786.", names)
+    report("consistency_one_account_per_person_unless_a_list_says_otherwise", len(acc) == 1 and not lst and not same,
+           f"two={[a['detail'] for a in acc]} listed_left_alone={not lst} same_account_left_alone={not same}")
+    org = consistency.org_number_conflicts("Alta Handel AS (960676157 MVA) skylder. Alta Handel AS, org.nr 943590710, er kreditor.")
+    org_ok = consistency.org_number_conflicts("Alta Handel AS (960676157 MVA) skylder. Alta Handel AS, org.nr 960 676 157, er kreditor. "
+                                              "Nordea Bank ASA har org.nr 123456789.")
+    report("consistency_one_org_number_per_company", len(org) == 1 and not org_ok, f"two={[o['detail'] for o in org]} same_number_left_alone={not org_ok}")
+    cells = consistency.header_value_conflicts("| Felt | Verdi |\n|---|---|\n| Fødselsnummer | 19 år |\n| Navn | Ola |\n\nFødselsnummer: 12.04.2025\nAlder: 44 år\nTelefon: 22 33 44 55\n")
+    cells_ok = consistency.header_value_conflicts("| Navn | Fødselsnummer | Alder |\n|---|---|---|\n| Ola | 01017012345 | 55 år |\n")
+    report("consistency_table_cell_against_its_header", [c["quote"] for c in cells] == ["19 år", "12.04.2025"] and not cells_ok,
+           f"found={[c['detail'] for c in cells]} matching_cells_left_alone={not cells_ok}")
+    nl = consistency.non_latin_script("Reglene for 数据处理 gjelder, og Привет.")
+    nl_ok = consistency.non_latin_script("Åse Ødegård bor på Ålesund, café « » – æøå ÆØÅ üéñ.")
+    report("consistency_no_other_script", len(nl) == 1 and nl[0]["detail"].startswith("数据处理") and not nl_ok, f"found={nl and nl[0]['detail']}")
+    eng = consistency.english_words("Svaret må komme within tre veker.")
+    eng_ok = consistency.english_words("Han sa ja og gikk. The Hub AS ligger i Bergen. Hun er ei and.")
+    report("consistency_english_words_in_running_text", len(eng) == 1 and eng[0]["detail"] == ["within"] and not eng_ok,
+           f"found={eng and eng[0]['detail']} capitalised_name_and_norwegian_`and`_left_alone={not eng_ok}")
+    flagged = sum(bool(consistency.english_words(d["text_input"])) for d in gold_docs)
+    fp = 0
+    for d in gold_docs:
+        if consistency.english_words(d["text_input"]):
+            words = re.findall(r"[a-zæøå]+", d["text_input"].lower())
+            nor = sum(w in {"og", "er", "som", "til", "med", "av", "ikke", "på", "det", "har"} for w in words)
+            eng_n = sum(w in {"the", "and", "of", "to", "is", "in", "that", "with", "was", "are", "which"} for w in words)
+            fp += eng_n == 0
+    report("consistency_english_stoplist_has_no_false_positive_on_gold",
+           fp == 0 and flagged / max(1, len(gold_docs)) <= 0.08, f"gold_documents={len(gold_docs)} flagged={flagged} (English sentences) hits_with_no_English_at_all={fp}")
+    if gold_docs:
+        counts = collections.Counter()
+        for d in gold_docs:
+            for f in (consistency.spouse_conflicts(d["text_input"], d["output"].get("PERSON", []))
+                      + consistency.account_conflicts(d["text_input"], d["output"].get("PERSON", []))
+                      + consistency.org_number_conflicts(d["text_input"]) + consistency.header_value_conflicts(d["text_input"])
+                      + consistency.non_latin_script(d["text_input"]) + review.label_gate_defects(d["text_input"], d["output"])):
+                counts[f["code"]] += 1
+        report("new_gates_fire_on_no_gold_document", not counts, f"gold_documents={len(gold_docs)} hits={dict(counts)}")
+
+    # -- the logged post-pass over a finished run -------------------------------------------------------------------
+    import postpass_labels as pp
+    ptext = ("Hanna Rørvik (kvinne, 57 år) er sykepleier på Haukeland Universitetssjukehus. Det framgår at Hanna Rørvik har en "
+             "domfellelse for bedrageri fra 2018. Hun bor hos sin mann. Barnet fødde 2010. Saksnummer: 2025/GEN/001. "
+             "Beløpet er utestående hos Alta Handel AS.")
+    pdoc = {"id": "SYB-000001", "text_input": ptext,
+            "output": {"PERSON": ["Hanna Rørvik"], "AGE": ["57 år"], "EMPLOYMENT": ["sykepleier på Haukeland Universitetssjukehus"],
+                       "CRIMINAL": ["at Hanna Rørvik har en domfellelse for bedrageri fra 2018"], "ORGANIZATION": ["Alta Handel AS"]}}
+    pmeta = {"id": "SYB-000001", "dataset": "benchmark", "genre": "nav_decision", "variant": "prose_letter", "form": "nb",
+             "profile": "typical", "pii_free": False, "near_miss_only": False, "role_words": [], "planted_negatives": [],
+             "document_date": "2025-04-10",
+             "provenance": {"planned": {"PERSON": ["Hanna Rørvik"], "AGE": ["57 år"], "ORGANIZATION": ["Alta Handel AS"],
+                                        "EMPLOYMENT": ["sykepleier på Haukeland Universitetssjukehus"]}, "sweep": {},
+                            "auditor": {"CRIMINAL": ["at Hanna Rørvik har en domfellelse for bedrageri fra 2018"]}}}
+    res = pp.postpass_document(pdoc, pmeta, types_all)
+    new_out = (res["doc"] or {}).get("output", {})
+    report("postpass_normalises_the_auditor_span_and_runs_the_new_sweeps",
+           not res["drop"] and new_out.get("CRIMINAL") == ["domfellelse for bedrageri fra 2018"]
+           and "Haukeland Universitetssjukehus" in new_out.get("ORGANIZATION", []) and new_out.get("GENDER") == ["kvinne"]
+           and "sin mann" in new_out.get("FAMILY_RELATION", []) and new_out.get("DATE_OF_BIRTH") == ["2010"]
+           and new_out.get("CASE_NUMBER") == ["2025/GEN/001"]
+           and res["meta"]["provenance"]["auditor"] == {"CRIMINAL": ["domfellelse for bedrageri fra 2018"]}
+           and res["meta"]["postpass"][pp.POSTPASS_TAG] and not validate_record_violations(ptext, new_out, types_all),
+           f"output={sorted(new_out)} rules={sorted({c['rule'] for c in res['changes']})}")
+    bad_out = dict(pdoc["output"], CRIMINAL=["Beløpet er utestående hos Alta Handel AS, og det foreligger ingen avtaler."])
+    res2 = pp.postpass_document({**pdoc, "text_input": ptext.replace("Beløpet er utestående hos Alta Handel AS.",
+                                                                  "Beløpet er utestående hos Alta Handel AS, og det foreligger ingen avtaler."),
+                                 "output": bad_out}, {**pmeta, "provenance": {"planned": {}, "sweep": {}, "auditor": {"CRIMINAL": [bad_out["CRIMINAL"][0]]}}}, types_all)
+    report("postpass_removes_an_auditor_span_it_cannot_normalise",
+           not res2["drop"] and "CRIMINAL" not in res2["doc"]["output"] and any(c["rule"] == "auditor_span_refused" for c in res2["changes"]),
+           f"changes={[(c['rule'], c.get('reason')) for c in res2['changes'] if c['rule'] == 'auditor_span_refused']}")
+    two = ptext + " Hun er gift med Per Olsen. Ektefellen Ola Hansen kom."
+    res3 = pp.postpass_document({**pdoc, "text_input": two, "output": dict(pdoc["output"], PERSON=["Hanna Rørvik", "Per Olsen", "Ola Hansen"])},
+                                pmeta, types_all)
+    report("postpass_drops_a_document_that_fails_a_gate", res3["drop"] == ["two_current_spouses"] and res3["doc"] is None, f"drop={res3['drop']}")
+    with tempfile.TemporaryDirectory() as tmp:
+        run_dir = os.path.join(tmp, "run")
+        os.makedirs(run_dir)
+        d2 = {**pdoc, "id": "SYB-000002", "text_input": two,
+              "output": dict(pdoc["output"], PERSON=["Hanna Rørvik", "Per Olsen", "Ola Hansen"])}
+        m2 = {**pmeta, "id": "SYB-000002"}
+        for name, rows in (("benchmark_batch_00000.jsonl", [pdoc, d2]), ("benchmark_batch_00000_labelled.jsonl", [pdoc, d2]),
+                           ("benchmark_batch_00000_meta.jsonl", [pmeta, m2]), ("discarded.jsonl", [{"index": 5, "reason": "x"}])):
+            with open(os.path.join(run_dir, name), "w", encoding="utf-8") as handle:
+                handle.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+        out_dir = os.path.join(run_dir, pp.POSTPASS_TAG)
+        base = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "postpass_labels.py"), "--run", run_dir, "--out", out_dir]
+        dry = subprocess.run(base, capture_output=True, text=True)
+        untouched = len(open(os.path.join(run_dir, "benchmark_batch_00000.jsonl"), encoding="utf-8").read().splitlines()) == 2
+        applied = subprocess.run(base + ["--apply"], capture_output=True, text=True)
+        again = subprocess.run(base + ["--apply"], capture_output=True, text=True)
+        kept_rows = [json.loads(line) for line in open(os.path.join(run_dir, "benchmark_batch_00000.jsonl"), encoding="utf-8")]
+        discarded = [json.loads(line) for line in open(os.path.join(run_dir, "discarded.jsonl"), encoding="utf-8")]
+        backed = len(open(os.path.join(out_dir, "backup", "benchmark_batch_00000.jsonl"), encoding="utf-8").read().splitlines()) == 2
+        validated = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "validate_labels.py"),
+                                    os.path.join(run_dir, "benchmark_batch_00000_labelled.jsonl"), "--config", "data/synthetic/types_config.yaml"],
+                                   capture_output=True, text=True)
+        report("postpass_script_backs_up_rewrites_logs_and_marks_the_dropped_as_discarded",
+               dry.returncode == 0 and untouched and applied.returncode == 0 and backed and again.returncode == 2
+               and [r["id"] for r in kept_rows] == ["SYB-000001"] and [d["index"] for d in discarded] == [5, 2]
+               and os.path.exists(os.path.join(out_dir, "changes.jsonl")) and os.path.exists(os.path.join(out_dir, "dropped.jsonl"))
+               and validated.returncode == 0,
+               f"dry_run_untouched={untouched} kept={[r['id'] for r in kept_rows]} discarded={[d['index'] for d in discarded]} "
+               f"second_apply_refused={again.returncode == 2} validate_labels={validated.returncode}")
+
+    # -- 6. smaller sections for case files, and the section that failed is the one redone -----------------------
+    loads = []
+    bank = dataset_mod.select_clause_bank(clause_bank, partition, "benchmark")
+    negative_bank = bank.pop("negatives")
+    import random
+    for seed in range(0, 45, 3):
+        plan = gen.DocPlan(idx=seed, genre="police_report", variant="prose_letter", form="nb", length_band=(3600, 4600),
+                           forced_types=[], profile="case_file", type_target=22, art9_cap=2, n_negatives=2)
+        rec = gen.sample_record(random.Random(seed), seed, plan, "seeded", taxonomy_index, bank, set(data.PUBLIC_FIGURES),
+                                negative_bank=negative_bank, dataset="benchmark")
+        sp = sections_mod.build_plan(rec, random.Random(seed))
+        loads.append((max(s.load for s in sp.sections), len(sp.sections)))
+    report("case_file_sections_hold_at_most_5_items", loads and max(m for m, _n in loads) <= sections_mod.CASE_FILE_MAX_ITEMS
+           and max(n for _m, n in loads) <= sections_mod.CASE_FILE_MAX_SECTIONS,
+           f"documents={len(loads)} max_load={max(m for m, _n in loads)} sections={min(n for _m, n in loads)}..{max(n for _m, n in loads)}")
+
+    # -- 7. through the pipeline --------------------------------------------------------------------------------------
+    place_names = {p for _c, p in data.POSTAL_PAIRS}
+    agency_names = set(data.AGENCY_NAMES)
+    bench_bank = dataset_mod.select_clause_bank(clause_bank, partition, "benchmark")
+    negative_bank = bench_bank.pop("negatives")
+
+    def run(kind, *, restatement=True, forced=("CRIMINAL", "HEALTH", "ECONOMIC_STATUS"), genres=("police_report", "nav_decision"),
+            sectioning="off", profile="typical", n_negatives=0):
+        mock_ = _ReadingTwoMock(kind, len(genres))
+        plans = [gen.DocPlan(idx=800 + i, genre=g, variant="prose_letter", form="nb", length_band=(1600, 2800),
+                             forced_types=list(forced), profile=profile, type_target=9, art9_cap=1, n_negatives=n_negatives)
+                 for i, g in enumerate(genres)]
+        cfg = gen.GenerationConfig(
+            strategy="seeded", invalid_checksum_rate=0.0, retries=3, near_dup_threshold=0.7, g7_policy="reject",
+            batch_size=4, audit=True, max_audit_repairs=1, dataset="benchmark", negative_bank=negative_bank,
+            sectioning=sectioning, recall_tagger=None, restatement_check=restatement, recall_types=list(taxonomy_index))
+        sts, stats_ = gen.run_generation(plans, BASE_SEED, taxonomy_index, bench_bank, set(data.PUBLIC_FIGURES),
+                                         place_names, agency_names, mock_, cfg)
+        return sts, stats_, mock_
+
+    def first(st):
+        return next((e["stage"] for e in st.gate_log if not e.get("ok")), None)
+
+    sts, st_stats, mock_ = run("restate_span")
+    adds = [st.restate_added for st in sts]
+    report("pipeline_restatement_check_labels_the_span_the_model_wrote",
+           all(len(a) == 1 and a[0][1] == "pågrepet av en patrulje" for a in adds) and all(st.result.get("accepted") and st.attempt == 1 for st in sts)
+           and all("pågrepet av en patrulje" in v for st in sts for t, v in st.result["output"].items() if (t, "pågrepet av en patrulje") in adds[sts.index(st)]),
+           f"added={adds} attempts={[st.attempt for st in sts]}")
+    metas = [gen.accepted_lines(st, dataset_mod.MODES["benchmark"], "seeded")[1] for st in sts]
+    report("pipeline_restatement_is_in_the_meta_with_its_provenance_and_cost",
+           all(m["provenance"].get("restatement") and m["restatement"]["added"] and m["restatement"]["clauses"] >= 1
+               and "llm_seconds" in m["restatement"] for m in metas),
+           f"restatement={[m['restatement']['added'][0]['span'] for m in metas]}")
+    report("pipeline_restatement_check_is_one_call_per_document",
+           mock_.restate_calls == len(sts) and st_stats["restatement_checks"] == len(sts),
+           f"calls={mock_.restate_calls} documents={len(sts)} clauses_asked={st_stats['restatement_clauses']}")
+    sts, _, mock_ = run("restate_span", restatement=False)
+    report("pipeline_without_the_restatement_check_labels_nothing_and_makes_no_call",
+           mock_.restate_calls == 0 and all(not st.restate_added and st.restate_log is None for st in sts), f"calls={mock_.restate_calls}")
+    for kind, why in (("restate_undecided", "undecided"), ("restate_not_verbatim", "not_verbatim")):
+        sts, _, _m = run(kind)
+        firsts = [first(st) for st in sts]
+        reasons = [next((p["code"] for e in st.gate_log if e.get("stage") == "G19_restatement" for p in e["detail"]), None) for st in sts]
+        report(f"pipeline_{kind}_rejects_the_document", all(f == "G19_restatement" for f in firsts) and all(r == why for r in reasons)
+               and all(st.result.get("accepted") and st.attempt == 2 for st in sts),
+               f"first={firsts} reasons={reasons} attempts={[st.attempt for st in sts]}")
+    for kind, stage in (("spouses", "G19_consistency"), ("non_latin", "G19_consistency"), ("english", "G19_consistency"),
+                        ("deny_context", "G20_label_gate"), ("merged_names", "G20_label_gate")):
+        sts, _, _m = run(kind, restatement=False)
+        firsts = [first(st) for st in sts]
+        report(f"pipeline_{kind}_is_rejected", all(f == stage for f in firsts) and all(st.result.get("accepted") and st.attempt == 2 for st in sts),
+               f"first={firsts} attempts={[st.attempt for st in sts]}")
+    # a restatement failure in a sectioned document redoes the one section the failure points at, not the whole document
+    sts, st_stats, _m = run("restate_refused_section", sectioning="always", genres=("police_report",), profile="dense")
+    st = sts[0]
+    report("pipeline_a_sectioned_document_redoes_only_the_section_the_restatement_failure_points_at",
+           st.result.get("accepted") and st.attempt == 1 and first(st) == "G19_restatement"
+           and st_stats.get("section_regenerations_G19_restatement", 0) == 1 and "den er avsluttet" not in st.result["text"],
+           f"attempt={st.attempt} first={first(st)} regenerations={ {k: v for k, v in st_stats.items() if 'regenerations' in k} }")
+    return ok
+
 def bench_clause_bank(clause_bank: dict, partition: dict) -> dict:
     """The benchmark share of the clause bank without its negatives, as `sample_record` takes it."""
     bank = dataset_mod.select_clause_bank(clause_bank, partition, "benchmark")
@@ -4929,6 +5345,7 @@ def main() -> int:
     all_passed &= spec_change_checks(taxonomy_index, clause_bank, partition)
     all_passed &= reading_pass_checks(taxonomy_index, clause_bank, partition)
     all_passed &= recall_and_consistency_checks(taxonomy_index, clause_bank, partition, args.gold_v2_glob)
+    all_passed &= second_reading_checks(taxonomy_index, clause_bank, partition, args.gold_v2_glob)
     all_passed &= resume_checks(out_dir)
 
     clause_literals = ([pv.value for pv in states[16].record.planned if pv.value_kind == "clause" and pv.value]

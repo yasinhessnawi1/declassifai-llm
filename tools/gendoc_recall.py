@@ -407,7 +407,13 @@ def decide(text: str, output: Dict[str, List[str]], candidates: Sequence[dict], 
                 problems.append({"code": "not_verbatim", "sentence": cand["sentence"][:120], "span": span, "type": etype})
                 entry["outcome"] = "inconsistent"
                 continue
-            etype, span, _rule = review.normalise_clause(etype, span)
+            etype, normalised, rule = review.normalise_auditor_span(etype, span, cand["sentence"])
+            if normalised is None:
+                problems.append({"code": "auditor_span_refused", "sentence": cand["sentence"][:120], "span": span,
+                                 "type": etype, "why": rule})
+                entry["outcome"] = "inconsistent"
+                continue
+            span = normalised
             if span in out.get(etype, []):
                 continue
             if any(lo < b and a < hi for lo, hi in protected for a, b in review.occurrences(text, span)):
@@ -452,11 +458,166 @@ def context_of(text: str, spans: Sequence[Tuple[int, int]], idx: int) -> Tuple[s
 
 
 # ---------------------------------------------------------------------------------------------------
+# The targeted restatement check
+# ---------------------------------------------------------------------------------------------------
+
+RESTATE_OPEN = "<<<DOKUMENT>>>"
+RESTATE_CLOSE = "<<<SLUTT PÅ DOKUMENT>>>"
+RESTATE_TOKENS_PER_CLAUSE = 70
+RESTATE_TOKENS_BASE = 60
+
+_RESTATE_TASK = """Du er annotatør i et datasett-prosjekt for personopplysninger i norske dokumenter. Under står et \
+dokument og en nummerert liste over opplysninger som allerede er registrert som utdrag (klausuler) i dokumentet.
+
+Oppgave: For hver klausul, avgjør om en ANNEN setning i dokumentet sier det samme faktumet (om samme person, med \
+andre ord eller gjentatt). Regelverket (B6) gjør hver slik gjentakelse til et utdrag for seg. Hvis ja, skriv hvert \
+slikt utdrag ordrett fra dokumentet, avgrenset etter reglene for hvor et utdrag begynner og slutter. Selve klausulen \
+og setningen den står i regnes ikke. Et utdrag er aldri en hel setning, har ikke punktum til slutt og har ikke en \
+leddsetning til.
+
+Svar med én JSON-linje per klausul, i rekkefølge:
+
+{"clause": <nummer>, "spans": ["<ordrett utdrag>", ...]}
+
+Bruk en tom liste når ingen annen setning sier det samme. Bruk "spans": null bare hvis du ikke kan avgjøre det. \
+Ikke skriv forklaringer."""
+
+
+def restatement_clauses(output: Dict[str, List[str]], planned: Iterable[Tuple[str, str]]) -> List[Tuple[str, str]]:
+    """The tier-C clauses of a document: the planned clause labels of the types B6 applies to, as labelled."""
+    planned_by_type: Dict[str, List[str]] = {}
+    for etype, value in planned:
+        if value:
+            planned_by_type.setdefault(etype, []).append(value)
+    clauses = []
+    for etype in sorted(review._RESTATEMENT_TYPES):
+        for span in output.get(etype, []):
+            if any(v == span or v in span or span in v for v in planned_by_type.get(etype, [])):
+                clauses.append((etype, span))
+    return clauses
+
+
+def build_restatement_prompt(text: str, clauses: Sequence[Tuple[str, str]], types: Sequence[str], doc_seed: int,
+                             spec: Optional[str] = None) -> str:
+    """One prompt for all the clauses of a document (a single model call per document)."""
+    from gendoc_backends import MANIFEST_SENTINEL
+    wanted = list(dict.fromkeys(t for t, _c in clauses))
+    sections = "\n\n".join(s for s in (type_section(t, spec) for t in wanted) if s)
+    listing = "\n".join(f"{i}. {t}: «{c}»" for i, (t, c) in enumerate(clauses, 1))
+    body = (f"{_RESTATE_TASK}\n\nTyper: {', '.join(types)}\n\nRegler for hvor et utdrag begynner og slutter:\n{boundary_rules(spec)}\n\n"
+            f"Definisjon av typene:\n{sections}\n\n{RESTATE_OPEN}\n{text}\n{RESTATE_CLOSE}\n\nRegistrerte klausuler:\n{listing}\n")
+    manifest = [f"SEED|{doc_seed}", "RESTATE|1"] + [f"CLAUSE|{i}|{t}|{c}" for i, (t, c) in enumerate(clauses, 1)]
+    return body + "\n" + MANIFEST_SENTINEL + "\n" + "\n".join(manifest)
+
+
+def parse_restatement_reply(reply: str, n: int) -> dict:
+    """Parse a reply into `{"answers": {clause number: [spans] | None}, "problems": [str]}`.
+
+    A clause with no line, a line that is not JSON of the format, and `spans: null` are problems
+    (the check could not decide).
+    """
+    answers: Dict[int, Optional[List[str]]] = {}
+    problems: List[str] = []
+    body = "\n".join(ln for ln in reply.strip().splitlines() if not ln.strip().startswith("```")).strip()
+    items: List[Tuple[str, object]] = []  # (raw line for messages, parsed object)
+    if body.startswith("["):
+        try:
+            items = [(json.dumps(o, ensure_ascii=False), o) for o in json.loads(body)]
+        except ValueError:
+            problems.append(f"not_json: {body[:60]}")
+    else:
+        for line in (ln.strip() for ln in body.splitlines() if ln.strip()):
+            try:
+                items.append((line, json.loads(line.rstrip(","))))
+            except ValueError:
+                problems.append(f"not_json: {line[:60]}")
+    for line, obj in items:
+        if isinstance(obj, dict) and isinstance(obj.get("clause"), str) and obj["clause"].strip().isdigit():
+            obj = {**obj, "clause": int(obj["clause"])}
+        if isinstance(obj, dict) and "spans" not in obj and isinstance(obj.get("span"), str):
+            obj = {**obj, "spans": [obj["span"]]}
+        if not isinstance(obj, dict) or not isinstance(obj.get("clause"), int) or "spans" not in obj:
+            problems.append(f"bad_item: {line[:60]}")
+            continue
+        spans = obj["spans"]
+        if spans is None:
+            answers[obj["clause"]] = None
+            problems.append(f"undecided_clause_{obj['clause']}")
+        elif isinstance(spans, list) and all(isinstance(x, str) for x in spans):
+            answers[obj["clause"]] = [x for x in spans if x.strip()]
+        else:
+            problems.append(f"bad_spans: {line[:60]}")
+    for i in range(1, n + 1):
+        if i not in answers and not any(p.startswith(f"undecided_clause_{i}") for p in problems):
+            problems.append(f"no_answer_for_clause_{i}")
+    return {"answers": answers, "problems": problems}
+
+
+def decide_restatement(text: str, output: Dict[str, List[str]], clauses: Sequence[Tuple[str, str]], reply: str,
+                       types: Sequence[str], types_config_types: Sequence[str],
+                       protected: Sequence[Tuple[int, int]] = ()) -> dict:
+    """Turn the restatement reply into additions, or into a rejection (`G19_restatement`).
+
+    Every span goes through the same normaliser and the same validation as a recall-auditor span. A
+    reply that does not answer every clause, a span that is not in the document, or a span the normaliser
+    refuses makes the check undecided, and an undecided check rejects the document.
+
+    Returns:
+        `{"ok", "output", "added": [{type, span, clause, sentence}], "answers", "problems"}`.
+    """
+    parsed = parse_restatement_reply(reply, len(clauses))
+    problems = []
+    for p in parsed["problems"]:
+        tail = re.search(r"(\d+)$", p)
+        k = int(tail.group(1)) if tail and p.startswith(("undecided_clause_", "no_answer_for_clause_")) else 0
+        problems.append({"code": "undecided", "why": p, **({"clause": clauses[k - 1][1][:80]} if 0 < k <= len(clauses) else {})})
+    out = {k: list(v) for k, v in output.items()}
+    added: List[dict] = []
+    for i, (ctype, clause) in enumerate(clauses, 1):
+        for span in parsed["answers"].get(i) or []:
+            if span not in text:
+                problems.append({"code": "not_verbatim", "clause": clause[:80], "span": span})
+                continue
+            sentence = review._sentence_containing(text, span)
+            etype, norm, rule = review.normalise_auditor_span(ctype, span, sentence)
+            if norm is None:
+                problems.append({"code": "restatement_span_refused", "clause": clause[:80], "span": span, "why": rule})
+                continue
+            span = norm
+            if span in out.get(etype, []) or span == clause:
+                continue
+            spots = review.occurrences(text, span)
+            if not spots:
+                problems.append({"code": "not_verbatim", "clause": clause[:80], "span": span})
+                continue
+            if any(lo < b and a < hi for lo, hi in protected for a, b in spots):
+                continue
+            if _embedded(text, span):
+                problems.append({"code": "span_inside_a_longer_word", "clause": clause[:80], "span": span})
+                continue
+            if all(any(t == etype and c <= a and b <= d for t, c, d in _label_intervals(text, out)) for a, b in spots):
+                continue
+            out.setdefault(etype, []).append(span)
+            pruned = review.prune_redundant_nested(text, out)
+            violations = validate_record({"text_input": text, "output": pruned}, list(types_config_types))
+            if violations:
+                out[etype].remove(span)
+                problems.append({"code": "fails_validate_labels", "clause": clause[:80], "span": span,
+                                 "violations": [v["code"] for v in violations][:3]})
+                continue
+            out = {k: list(v) for k, v in pruned.items()}
+            added.append({"type": etype, "span": span, "clause": clause, "sentence": sentence})
+    ok = not problems
+    return {"ok": ok, "output": out if ok else output, "added": added if ok else [], "answers": parsed["answers"],
+            "problems": problems}
+
+
+# ---------------------------------------------------------------------------------------------------
 # Provenance and the report
 # ---------------------------------------------------------------------------------------------------
 
 def provenance(output: Dict[str, List[str]], planned: Iterable[Tuple[str, str]],
-               auditor: Iterable[Tuple[str, str]]) -> Dict[str, Dict[str, List[str]]]:
+               auditor: Iterable[Tuple[str, str]], restatement: Iterable[Tuple[str, str]] = ()) -> Dict[str, Dict[str, List[str]]]:
     """Where each label came from: `{"planned" | "sweep" | "auditor": {TYPE: [strings]}}`.
 
     A string the auditor added is `auditor`. A string that is a planned value, or contains one or lies
@@ -465,13 +626,18 @@ def provenance(output: Dict[str, List[str]], planned: Iterable[Tuple[str, str]],
     clause the sweeps found, is `sweep`.
     """
     added = set(auditor)
+    restated = set(restatement)
     planned_by_type: Dict[str, List[str]] = {}
     for etype, value in planned:
         planned_by_type.setdefault(etype, []).append(value)
     result: Dict[str, Dict[str, List[str]]] = {"planned": {}, "sweep": {}, "auditor": {}}
+    if restated:
+        result["restatement"] = {}
     for etype, spans in output.items():
         for span in spans:
-            if (etype, span) in added:
+            if (etype, span) in restated:
+                source = "restatement"
+            elif (etype, span) in added:
                 source = "auditor"
             elif any(v == span or v in span or span in v for v in planned_by_type.get(etype, []) if v):
                 source = "planned"
@@ -489,7 +655,7 @@ def recall_report(metas: Sequence[dict]) -> dict:
     quoted examples.
     """
     per_type: Dict[str, Dict[str, int]] = {}
-    totals = {"planned": 0, "sweep": 0, "auditor": 0}
+    totals = {"planned": 0, "sweep": 0, "auditor": 0, "restatement": 0}
     candidates = predicted = added_n = docs_with_candidates = docs_with_additions = 0
     examples: List[dict] = []
     seconds_tagger = seconds_llm = 0.0
@@ -497,7 +663,7 @@ def recall_report(metas: Sequence[dict]) -> dict:
         prov = meta.get("provenance") or {}
         for source in totals:
             for etype, spans in (prov.get(source) or {}).items():
-                per_type.setdefault(etype, {"planned": 0, "sweep": 0, "auditor": 0})[source] += len(spans)
+                per_type.setdefault(etype, {"planned": 0, "sweep": 0, "auditor": 0, "restatement": 0})[source] += len(spans)
                 totals[source] += len(spans)
         rec = meta.get("recall") or {}
         n_c = len(rec.get("candidates", []))

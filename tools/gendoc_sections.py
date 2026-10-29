@@ -58,6 +58,12 @@ TARGET_ITEMS = 5
 MAX_ITEMS = 7
 MIN_SECTIONS = 3
 MAX_SECTIONS = 8
+# A case file plants 25 items or more, and only 12 % of them were kept: a defect anywhere sent the whole
+# document back. Smaller sections lose less when one is redone, so a case file is planned at 4 items a section
+# (5 at most), with room for the extra sections.
+CASE_FILE_TARGET_ITEMS = 4
+CASE_FILE_MAX_ITEMS = 5
+CASE_FILE_MAX_SECTIONS = 10
 HEADERLESS_SHARE = 0.25
 HEADER_CONTEXT_CHARS = 1500
 CONTEXT_BUDGET_CHARS = 3200
@@ -469,8 +475,11 @@ def build_plan(record, rng: random.Random) -> SectionPlan:
     """
     n_items = len(record.planned) + len(record.planted_negatives)
     family = family_for(record.genre)
-    n = max(MIN_SECTIONS, math.ceil(n_items / TARGET_ITEMS), math.ceil(n_items / MAX_ITEMS))
-    n = min(n, MAX_SECTIONS)
+    case_file = getattr(record, "profile", None) == "case_file"
+    target, cap, most = ((CASE_FILE_TARGET_ITEMS, CASE_FILE_MAX_ITEMS, CASE_FILE_MAX_SECTIONS) if case_file
+                         else (TARGET_ITEMS, MAX_ITEMS, MAX_SECTIONS))
+    n = max(MIN_SECTIONS, math.ceil(n_items / target), math.ceil(n_items / cap))
+    n = min(n, most)
     kinds = _fit_sequence(FAMILIES[family], n)
     n = len(kinds)
     headings = _pick_headings(rng, family, kinds, record.form,
@@ -480,7 +489,6 @@ def build_plan(record, rng: random.Random) -> SectionPlan:
     sections = [Section(i, kind, headings[i] if visible else None, headings[i], KINDS[kind][desc_key])
                 for i, kind in enumerate(kinds)]
 
-    cap = MAX_ITEMS
     bundles = sorted(_bundles(record), key=lambda b: (-len(b["members"]), min(b["members"]), b["negative"]))
     for bundle in bundles:
         size = len(bundle["members"])

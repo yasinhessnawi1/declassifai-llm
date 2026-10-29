@@ -215,6 +215,29 @@ def _institution_after(text: str, pos: int) -> Optional[str]:
     return " ".join(tokens) if text[pos:pos + len(" ".join(tokens))] == " ".join(tokens) else None
 
 
+def nested_employer_orgs(spans: Sequence[str], orgs: Sequence[str]) -> List[str]:
+    """The employers written inside EMPLOYMENT spans that no ORGANIZATION label holds (B12, nested).
+
+    An employer is the capitalised run that reads as an institution or company right after
+    `hos/ved/i/på/av/for` and that runs to the end of the span (directly attached, no clause break).
+    The name is taken in the form the span has it.
+    """
+    found: List[str] = []
+    labelled = [o for o in orgs if o]
+    for span in spans:
+        for prep in re.finditer(r"[ \t]+(?:hos|ved|i|på|av|for)[ \t]+", span):
+            rest = span[prep.end():]
+            if not rest[:1].isupper():
+                continue
+            name = _institution_after(span, prep.end())
+            if not name or rest.rstrip(" ,;") != name:
+                continue
+            if any(name == o or name in o for o in labelled) or name in found:
+                continue
+            found.append(name)
+    return found
+
+
 def extend_employment_spans(text: str, spans: Sequence[str], orgs: Sequence[str]) -> Tuple[Dict[str, List[str]], List[str]]:
     """The long forms of employment spans that are directly followed by `hos/ved/i/på/av <organisation>`.
 
@@ -280,9 +303,15 @@ def unnamed_role_only(text: str, span: str) -> bool:
     return True
 
 
+_ABSENCE_PARTICIPLES = (
+    r"opplyst|oppgitt|oppgjeve|fastslått|dokumentert|påvist|bekreftet|bekrefta|kjent|funnet|funne|nevnt|nemnt|"
+    r"omtalt|rapportert|registrert|hevdet|hevda|påstått|antydet|antyda|belagt|sannsynliggjort|sannsynleggjort")
 _ABSENCE_WRAPPER_RE = re.compile(
-    r"\b(?:ikke|ikkje)[ \t]+(?:heilt[ \t]+)?(?:opplyst|oppgitt|fastslått|fastslege|dokumentert|påvist|bekreftet|"
-    r"bekrefta|kjent|funnet|funne|nevnt|nemnt|omtalt|rapportert|registrert)[ \t]+(?:om[ \t]+)?(?:at[ \t]+)?"
+    r"\b(?:(?:ikke|ikkje)[ \t]+(?:(?:er|vore|vert|blitt|blir|blei|vart)[ \t]+)?(?:heilt[ \t]+)?"
+    rf"(?:{_ABSENCE_PARTICIPLES})[ \t]+(?:om[ \t]+)?(?:at[ \t]+)?"
+    r"|(?:ikke|ikkje)[ \t]+(?:grunnlag|grunn)[ \t]+(?:for|til)[ \t]+(?:å[ \t]+(?:hevde|hevda|anta|tru|tro)[ \t]+)?at[ \t]+"
+    r"|ingenting[ \t]+tyder[ \t]+på[ \t]+at[ \t]+"
+    r"|ingen[ \t]+(?:indikasjon|indikasjonar|indikasjoner)[ \t]+(?:på|om)[ \t]+at[ \t]+)"
     r"(?:\S+[ \t]+){0,3}$", re.IGNORECASE)
 
 
@@ -584,6 +613,9 @@ def sweep_bare_kin(text: str, covered: List[Tuple[int, int]], protected: Sequenc
         emit(m.start("noun"), m.end("noun"), "bare_kin_noun")
     for m in re.finditer(r"(?<![\wæøåÆØÅ])(?i:far[ \t]+og[ \t]+mor|mor[ \t]+og[ \t]+far)(?![\wæøåÆØÅ])", text):
         emit(m.start(), m.end(), "bare_kin_noun")
+    # `hos sin mann`, `sin kone`: a possessive makes `mann` a spouse (B39); a bare `mann` is a man and is left alone
+    for m in re.finditer(r"(?<![\wæøåÆØÅ])(?i:(?:sin|si|sitt|hans|hennes|hennar|deira|deres)[ \t]+(?:mann|kone|make))(?![\wæøåÆØÅ])", text):
+        emit(m.start(), m.end(), "bare_kin_noun")
     for m in re.finditer(r"(?<![\wæøåÆØÅ])(?i:(?:hans|hennes|hennar|deira|deres|sine|sin)[ \t]+(?:(?:eneste|felles)[ \t]+)?"
                          r"(?:\d+|ett|ei|to|tre|fire|fem|seks)?[ \t]*barn)(?![\wæøåÆØÅ])", text):
         emit(m.start(), m.end(), "bare_kin_noun")
@@ -645,6 +677,7 @@ def sweep_mentions(text: str, output: Dict[str, List[str]], protected: Sequence[
     found += gates._without_overlaps(sweep_work_as(text, covered, persons), found)
     found += gates._without_overlaps(sweep_bare_kin(text, covered, protected), found)
     found += gates._without_overlaps(sweep_vague_psychological(text, covered, persons), found)
+    found += gates._without_overlaps(sweep_case_numbers(text, covered, protected), found)
     return found
 
 
@@ -1090,6 +1123,12 @@ def apply_conventions(text: str, output: Output, *, birth_forms: Optional[Set[st
             _add(out, "BEHAVIORAL_PATTERN", form)
             change("BEHAVIORAL_PATTERN", span, form, "behavioral_pattern_keeps_its_actor")
 
+    # 1c. B12: a named employer written inside an EMPLOYMENT span (`sykepleier på Haukeland Universitetssjukehus`)
+    # is ORGANIZATION as well, whatever shape its name has
+    for org in nested_employer_orgs(out.get("EMPLOYMENT", []), out.get("ORGANIZATION", [])):
+        _add(out, "ORGANIZATION", org)
+        change("ORGANIZATION", None, org, "employer_inside_an_employment_span")
+
     # 2. a FAX_NUMBER needs a fax label
     for value in list(out.get("FAX_NUMBER", [])):
         verdict = fax_retype(text, value)
@@ -1214,3 +1253,224 @@ def sweep_text(text: str, output: Output, protected: Sequence[Tuple[int, int]] =
     found = gates.sweep_ages(text, covered) + gates.sweep_birth_years(text, covered) + gates.sweep_years(text, covered)
     found = gates._without_overlaps(found, [])
     return found + gates._without_overlaps(sweep_mentions(text, output, protected), found)
+
+
+# -- B41: the value under a case-number label ----------------------------------------------------------------------
+
+_CASE_LABEL_VALUE_RE = re.compile(
+    r"(?<![\wæøåÆØÅ])(?i:saksnummer|saknummer|saksnr\.?|saknr\.?|sak(?:s)?[ \t]+nr\.?)[ \t]*(?:[:=|][ \t*|]*\n?[ \t]*)"
+    r"(?P<v>[^\s|,;()*]+)")
+
+
+def sweep_case_numbers(text: str, covered: List[Tuple[int, int]], protected: Sequence[Tuple[int, int]] = ()) -> List[dict]:
+    """The value after a `Saksnummer:` label is CASE_NUMBER, a placeholder or not (B41, field-label authority).
+
+    An absence marker (`-`, `N/A`, `(blank)`, `ingen`) names no number and is left alone; so is a value with no digit.
+    """
+    findings, seen = [], set()
+    for m in _CASE_LABEL_VALUE_RE.finditer(text):
+        value = m.group("v").rstrip(".:")
+        a, b = m.start("v"), m.start("v") + len(value)
+        if (len(value) < 3 or not any(c.isdigit() for c in value) or value.lower() in seen
+                or gates._is_covered(a, b, covered) or gates._overlaps(a, b, list(protected))):
+            continue
+        seen.add(value.lower())
+        findings.append({"pattern": "case_number_under_its_label", "match": value, "start": a, "end": b,
+                         "action": "label", "label_type": "CASE_NUMBER"})
+    return findings
+
+
+# -- auditor spans go through the clause-start normaliser, and the shapes it cannot repair are refused -----------------
+
+_AUDITOR_FRAME_RE = re.compile(
+    r"^(?:(?:det[ \t]+er[ \t]+)?(?:funne|funnet|påvist|konstatert|oppgitt|opplyst|opplyser|hevda|hevdet|nemnt|nevnt|meldt|"
+    r"notert|registrert|anført|framhevd|fremhevet)[ \t]+)?(?:om[ \t]+)?at[ \t]+", re.IGNORECASE)
+_EXPLETIVE_RE = re.compile(
+    r"^det[ \t]+(?:ligg|ligger|foreligg|foreligger|finnes|finst|er|var)[ \t]+(?:(?:grunn|grunnlag)[ \t]+(?:til|for)[ \t]+)?",
+    re.IGNORECASE)
+_NAMED_SUBJECT_RE = re.compile(
+    r"^(?:[A-ZÆØÅ][\wæøåÆØÅ'\-]+[ \t]+){1,3}(?=(?:har[ \t]+hatt|har|hadde|er|var|blir|ble|vart|blei)\b)")
+# a finite verb that gives the span a subject of its own: `Beløpet på 40 000 kr er utestående ...`
+_FINITE_RE = re.compile(r"\b(er|var|har|hadde|blir|ble|vart|blei|foreligger|foreligg|finnes)\b", re.IGNORECASE)
+_FINITE_NOT_AFTER = {"som", "at", "og", "men", "å", "ikke", "ikkje", "kan", "skal", "vil", "må", "bør", "burde", "ville",
+                     "kunne", "skulle", "måtte", "har", "hadde", "til"}
+_SUBJECT_WORD = r"(?:det|han|hun|ho|hen|de|dei|den|vi|jeg|eg|[A-ZÆØÅ][\wæøåÆØÅ]+)"
+_FINITE_WORD = r"(?:er|var|har|hadde|ble|blei|vart|foreligger|foreligg|finnes|kan|skal|vil|må)"
+_SECOND_CLAUSE_RE = re.compile(
+    rf"[,;][ \t]+(?:og|men|mens|medan|fordi|siden|sidan|slik[ \t]+at)[ \t]+{_SUBJECT_WORD}[ \t]+(?:\w+[ \t]+){{0,1}}{_FINITE_WORD}\b"
+    r"|[,;][ \t]+(?:har|er|var|hadde|ble|blei|vart)\b"
+    rf"|\b(?:og|men|mens|medan)[ \t]+(?:det|han|hun|ho|hen|de|dei|den|vi|jeg|eg)[ \t]+(?:\w+[ \t]+){{0,2}}{_FINITE_WORD}\b"
+    r"|(?<!\bnr)(?<!\bDr)(?<!\bMr)(?<!\bMrs)(?<!\bkl)(?<!\bca)(?<!\bf)(?<!\bst)[.!?][ \t]+[A-ZÆØÅ]")
+_SUBJECT_PRONOUNS = {"han", "hun", "ho", "hen", "de", "dei", "den", "det", "vi", "jeg", "eg"}
+_FORM_ROLE_RE = re.compile(r"^(?:kontaktperson|kontaktpersonen|referanseperson|saksansvarleg|saksansvarlig)\b", re.IGNORECASE)
+
+
+def _sentence_containing(text: str, span: str) -> Optional[str]:
+    for a, _b in occurrences(text, span):
+        for s0, e0 in gates.sentence_spans(text):
+            if s0 <= a < e0:
+                return text[s0:e0].strip()
+    return None
+
+
+def has_own_subject(span: str) -> bool:
+    """Whether a span reads as a full clause: words, then a finite verb that is not a relative or auxiliary use."""
+    words = span.split()
+    for i, w in enumerate(words):
+        if i == 0 or i > 6:
+            continue
+        if _FINITE_RE.fullmatch(w.strip(",;")) and words[i - 1].lower().strip(",;") not in _FINITE_NOT_AFTER:
+            return True
+    return False
+
+
+def normalise_auditor_span(etype: str, span: str, sentence: Optional[str] = None) -> Tuple[str, Optional[str], Optional[str]]:
+    """The clause-start normaliser for a span the recall auditor wrote, and the refusals it cannot repair.
+
+    Planned spans are cut at the fact by `normalise_clause`. A span the model wrote on its own is cut the
+    same way and then more: a reporting frame (`at`, `funne at`), an expletive subject (`det ligg grunn til`),
+    a named subject with its linking verb (`Hanna Rørvik har`; a BEHAVIORAL_PATTERN keeps its actor, B18),
+    and a leading determiner (B2). What is left is refused when it is a whole sentence, holds a second clause
+    or a final period, or still starts with a determiner or `at`.
+
+    Args:
+        etype: The span's type.
+        span: The span text as the model wrote it.
+        sentence: The sentence it was taken from, when known (used to refuse a whole sentence).
+
+    Returns:
+        `(type, span, rule)` with the cut span and the rule that changed it (None when unchanged), or
+        `(type, None, reason)` when the span is refused.
+    """
+    etype, out, rule = normalise_clause(etype, span.strip())
+    if etype not in CLAUSE_TYPES:
+        return etype, out, rule
+    original = out
+    for _ in range(4):
+        before = out
+        m = _AUDITOR_FRAME_RE.match(out)
+        if m:
+            out = out[m.end():]
+        m = _EXPLETIVE_RE.match(out)
+        if m and len(out[m.end():].split()) >= 2:
+            out = out[m.end():]
+        m = re.match(r"^(?:jeg|eg|vi|de|dei)[ \t]+har[ \t]+(?=\S+[ \t]+\S)", out, re.IGNORECASE)
+        if m:
+            out = out[m.end():]
+        if etype != "BEHAVIORAL_PATTERN":
+            m = _NAMED_SUBJECT_RE.match(out)
+            if m:
+                rest = _LINKING_RE.sub("", out[m.end():], count=1)
+                if len(rest.split()) >= 2 and not _NEGATION_RE.match(rest):
+                    out = rest
+            out = strip_clause_lead(out)
+        m = _DETERMINER_RE.match(out)
+        if m and len(out[m.end():].split()) >= 2:
+            out = out[m.end():]
+        if out == before:
+            break
+    out = out.strip()
+    if out != original:
+        rule = "auditor_span_cut_at_the_fact"
+    if not out:
+        return etype, None, "empty"
+    if _AUDITOR_FRAME_RE.match(out) or re.match(r"^at[ \t]", out, re.IGNORECASE):
+        return etype, None, "starts_with_at"
+    if _DETERMINER_RE.match(out):
+        return etype, None, "starts_with_a_determiner"
+    if out[-1] in ".!?":
+        return etype, None, "final_period"
+    second = _SECOND_CLAUSE_RE.search(out)
+    if second and not (etype == "BEHAVIORAL_PATTERN" and len(out[:second.start()].split()) <= 3
+                       and re.match(r"[,;][ \t]+(?:har|er|var|hadde|ble|blei|vart)\b", second.group(0))):
+        return etype, None, "second_clause"
+    if sentence is not None:
+        whole = sentence.strip().rstrip(".!?")
+        if out.rstrip(".!?") == whole and (len(out.split()) >= 10 or (out[:1].isupper() and has_own_subject(out))):
+            return etype, None, "whole_sentence"
+    first = out.split()[0].lower()
+    if (has_own_subject(out) and etype != "BEHAVIORAL_PATTERN" and not _NAMED_SUBJECT_RE.match(out)
+            and not re.match(r"^(?:uten|utan)[ \t]+at\b", out, re.IGNORECASE)
+            and (out[:1].isupper() or first.endswith(("et", "en", "a", "ene", "ane")) or first in _SUBJECT_PRONOUNS)):
+        # B1: a short noun subject goes with its linking verb (`hunden er underernært` -> `underernært`); a long one is refused
+        m = re.match(r"^(?:\S+[ \t]+){1,2}?(?:er|var|har|hadde|blir|ble|vart|blei)[ \t]+(?=\S)", out)
+        if m and len(out[m.end():].split()) >= 1 and not _NEGATION_RE.match(out[m.end():]):
+            return etype, out[m.end():].strip(), "auditor_span_cut_at_the_fact"
+        return etype, None, "own_subject_and_verb"
+    if etype == "EMPLOYMENT" and _FORM_ROLE_RE.match(out):
+        return etype, None, "form_label_role"
+    return etype, out, rule
+
+
+# -- gates on the finished labels ------------------------------------------------------------------------------------
+
+_INSURANCE_CUE_RE = re.compile(r"forsikr|polise|skadenr|skadenummer|skademeld|forsikring|insurance|kasko|ansvarsforsikring",
+                               re.IGNORECASE)
+_CASE_CUE_NEAR_RE = re.compile(r"referanse|vedtak|saks?nr|saksnummer|saknummer|sak\b|klagenummer|vår ref|deres ref", re.IGNORECASE)
+
+
+def _window(text: str, a: int, b: int, before: int = 70, after: int = 25) -> str:
+    lo = max(text.rfind("\n", 0, a), a - before, 0)
+    hi_nl = text.find("\n", b)
+    hi = min(b + after, hi_nl if hi_nl >= 0 else len(text))
+    return text[lo:hi]
+
+
+def insurance_number_without_cue(text: str, output: Dict[str, List[str]]) -> List[dict]:
+    """INSURANCE_NUMBER labels with an occurrence that no insurance word stands near (B20: the type needs a private insurer).
+
+    `retype` is CASE_NUMBER when a case or decision word stands there instead, else None.
+    """
+    found = []
+    for value in output.get("INSURANCE_NUMBER", []):
+        for a, b in occurrences(text, value):
+            window = _window(text, a, b)
+            if _INSURANCE_CUE_RE.search(window):
+                continue
+            found.append({"code": "insurance_number_without_cue", "match": value,
+                          "retype": "CASE_NUMBER" if _CASE_CUE_NEAR_RE.search(window) else None})
+            break
+    return found
+
+
+def merged_person_names(text: str, output: Dict[str, List[str]]) -> List[dict]:
+    """A PERSON label that is two names run together (`Hanna Halvorsrud Åse Vaage`).
+
+    Four or more capitalised words that split into two parts each of two or more words, where both parts
+    are PERSON labels or stand in the text on their own.
+    """
+    persons = set(output.get("PERSON", []))
+    found = []
+    for name in persons:
+        tokens = name.split()
+        if len(tokens) < 4:
+            continue
+        for k in range(2, len(tokens) - 1):
+            left, right = " ".join(tokens[:k]), " ".join(tokens[k:])
+            if len(right.split()) < 2:
+                continue
+            alone = [part for part in (left, right) if part in persons or any(
+                not (a >= c and b <= d) for a, b in occurrences(text, part) for c, d in occurrences(text, name)[:1])]
+            if len(alone) == 2:
+                found.append({"code": "merged_person_names", "match": name, "parts": [left, right]})
+                break
+    return found
+
+
+def label_in_deny_context(text: str, output: Dict[str, List[str]]) -> List[dict]:
+    """A clause label with an occurrence inside `ikkje er hevdet at ...`, `ikke opplyst om at ...` (B15)."""
+    found = []
+    for etype in sorted(_RESTATEMENT_TYPES):
+        for span in output.get(etype, []):
+            for a, _b in occurrences(text, span):
+                sentence = re.split(r"[.!?\n]", text[max(0, a - 90):a])[-1]
+                if _ABSENCE_WRAPPER_RE.search(sentence):
+                    found.append({"code": "label_in_deny_context", "type": etype, "match": span})
+                    break
+    return found
+
+
+def label_gate_defects(text: str, output: Dict[str, List[str]]) -> List[dict]:
+    """Gates on a finished document's labels: deny context (B15), INSURANCE_NUMBER cue, merged PERSON names."""
+    return (label_in_deny_context(text, output) + insurance_number_without_cue(text, output)
+            + merged_person_names(text, output))

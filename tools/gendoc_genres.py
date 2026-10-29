@@ -374,7 +374,7 @@ def professional_lexicon() -> Tuple[str, ...]:
         "barnevernspedagog", "barnevernkonsulent", "rektor", "dommer", "dommar", "politiadvokat",
         "statsadvokat", "politimester", "lensmann", "forsvarer", "forsvarar", "aktor", "bedriftslege",
         "kommuneoverlege", "arbeidsmedisiner", "arbeidsmedisinar", "seniorinspektør", "inspektør",
-        "fagleder", "fagleiar", "konsulent", "politiførstebetjent", "psykiater", "dyrlege"}
+        "fagleder", "fagleiar", "konsulent", "politiførstebetjent", "psykiater", "dyrlege", "spesialist"}
     return tuple(sorted(w for w in words if w))
 
 

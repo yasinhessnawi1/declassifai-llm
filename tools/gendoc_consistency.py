@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import datetime
 import re
+import unicodedata
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import gendoc_gates as gates
@@ -248,6 +249,210 @@ def kin_word_vs_gender(text: str, people: Sequence[dict]) -> List[dict]:
                     findings.append({"code": "kin_word_of_the_wrong_sex",
                                      "detail": f"{p['name']} ({p['gender']}): `{m.group(0)}`"})
     return findings
+
+
+# -- 6. one current spouse, one account per person, one number per company ---------------------------------------
+
+_SPOUSE_WORDS = (r"(?:(?:nyleg|nylig|nå|no)[ \t]+)?(?:gift|gifta|giftet|gifte)[ \t]+(?:seg[ \t]+)?med"
+                 r"|(?:ektefellen|ektemannen|ektefelle|ektemann|kona|konen|hustruen|hustru|sambuaren|samboeren|sambuar|samboer"
+                 r"|partneren|partner)")
+_FORMER_BEFORE = re.compile(r"(?:tidligere|tidlegare|eks|ex|forrige|avdøde|avdød|skilt[ \t]+(?:fra|frå|med)|skild[ \t]+(?:fra|frå|med)|"
+                            r"ikke|ikkje|separert[ \t]+(?:fra|frå))[ \t\-]*$", re.IGNORECASE)
+
+
+def _names_rx(names: Sequence[str]) -> Optional["re.Pattern"]:
+    names = sorted({n for n in names if n and " " in n}, key=len, reverse=True)
+    if not names:
+        return None
+    return re.compile("(?<![\\wæøåÆØÅ])(?:" + "|".join(re.escape(n) for n in names) + ")(?![\\wæøåÆØÅ])")
+
+
+def spouse_conflicts(text: str, names: Sequence[str]) -> List[dict]:
+    """More than one current spouse (or partner) for one person: `nyleg gift med X` and `Ektefellen, Y`.
+
+    A spouse is a named person right after a spouse word. The person it is said of is the last other name
+    before it in the sentence (the sentence's subject), or `?` for the document's unnamed subject; two
+    different spouses for one person, none of them marked as a former one, is a contradiction.
+    """
+    name_rx = _names_rx(names)
+    if name_rx is None:
+        return []
+    by_subject: Dict[str, Dict[str, str]] = {}
+    for m in re.finditer(rf"(?<!{_LET})(?:{_SPOUSE_WORDS})(?!{_LET})[ \t]*[,:]?[ \t]*", text, re.IGNORECASE):
+        spouse = name_rx.match(text, m.end())
+        if not spouse:
+            continue
+        if _FORMER_BEFORE.search(text[max(0, m.start() - 30):m.start()]):
+            continue
+        lo, _hi = _sentence_bounds(text, m.start())
+        before = text[lo:m.start()]
+        subject = "?"
+        last = -1
+        for n in name_rx.finditer(before):
+            if n.group(0) != spouse.group(0) and n.start() > last:
+                subject, last = n.group(0), n.start()
+        by_subject.setdefault(subject, {}).setdefault(spouse.group(0), text[max(0, m.start() - 10):spouse.end()].strip())
+    if "?" in by_subject:
+        # an unnamed subject is the document's first named person
+        primary = next((n for n in names if n and " " in n), "?")
+        for spouse, quote in by_subject.pop("?").items():
+            by_subject.setdefault(primary, {}).setdefault(spouse, quote)
+    findings = []
+    for subject, spouses in by_subject.items():
+        if len(spouses) > 1:
+            findings.append({"code": "two_current_spouses", "detail": f"{subject}: {sorted(spouses)}",
+                             "quote": next(iter(spouses.values()))})
+    return findings
+
+
+_ACCOUNT_CUE = re.compile(r"(?:konto\w*|iban|bankkonto\w*)\b[^\n.;]{0,25}?$", re.IGNORECASE)
+_ACCOUNT_RE = re.compile(r"(?<![\d.])(?:NO\d{2}[ ]?\d{4}[ ]?\d{2}[ ]?\d{5}|\d{4}[ .]?\d{2}[ .]?\d{5})(?![\d])")
+_MANY_ACCOUNTS = re.compile(r"(?:flere|ulike|forskjellige|begge|to|tre|fire|alle)[ \t]+kontoer|kontoene|kontoane", re.IGNORECASE)
+
+
+def account_conflicts(text: str, names: Sequence[str]) -> List[dict]:
+    """Two different bank accounts for one person, unless the text says the person has several or lists them."""
+    name_rx = _names_rx(names)
+    if name_rx is None or _MANY_ACCOUNTS.search(text):
+        return []
+    accounts: List[Tuple[int, str]] = []
+    for m in _ACCOUNT_RE.finditer(text):
+        if _ACCOUNT_CUE.search(text[max(0, m.start() - 45):m.start()].split("\n")[-1]):
+            accounts.append((m.start(), re.sub(r"\D", "", m.group(0).replace("NO", "", 1) if m.group(0).startswith("NO") else m.group(0))))
+    if len({v for _p, v in accounts}) < 2 or len(accounts) >= 4:
+        return []  # a list of accounts is a list
+    by_person: Dict[str, set] = {}
+    for pos, value in accounts:
+        lo, _hi = _sentence_bounds(text, pos)
+        around = text[max(0, lo - 200):pos]
+        persons = [(n.start(), n.group(0)) for n in name_rx.finditer(around)]
+        owner = max(persons)[1] if persons else "?"
+        by_person.setdefault(owner, set()).add(value)
+    return [{"code": "two_accounts_for_one_person", "detail": f"{p}: {sorted(v)}", "quote": sorted(v)[0]}
+            for p, v in by_person.items() if len(v) > 1]
+
+
+_COMPANY_RE = re.compile(r"(?:[A-ZÆØÅ][\wæøåÆØÅ&\-]+[ \t]+){1,4}(?:AS|ASA|SA|DA|ANS|HF|KF|IKS|ENK)\b")
+_ORGNR_RE = re.compile(r"(?<![\d.])(\d{3}[ ]?\d{3}[ ]?\d{3})(?![\d])(?:[ \t]*MVA)?")
+_ORGNR_CUE = re.compile(r"(?:org\.?[ \t]*(?:nr|nummer)\.?|orgnr\.?|organisasjonsnummer|org\.?nummer|\()[ \t:]*$", re.IGNORECASE)
+
+
+def org_number_conflicts(text: str) -> List[dict]:
+    """Two different organisation numbers for one company."""
+    numbers: Dict[str, Dict[str, int]] = {}
+    for m in _ORGNR_RE.finditer(text):
+        tail_mva = text[m.end(1):m.end()].strip() == "MVA"
+        if not (tail_mva or _ORGNR_CUE.search(text[max(0, m.start() - 22):m.start()])):
+            continue
+        lo, _hi = _sentence_bounds(text, m.start())
+        companies = [c for c in _COMPANY_RE.finditer(text, lo, m.start()) if m.start() - c.end() <= 60]
+        if not companies:
+            continue
+        company = companies[-1].group(0)
+        numbers.setdefault(company, {}).setdefault(re.sub(r"\D", "", m.group(1)), m.start())
+    return [{"code": "two_org_numbers_for_one_company", "detail": f"{c}: {sorted(v)}", "quote": c}
+            for c, v in numbers.items() if len(v) > 1]
+
+
+# -- 7. a table cell or a field value of another type than its header ---------------------------------------------------
+
+_HEADER_KIND = [
+    ("fnr", re.compile(r"f.dselsnummer|f.dselsnr|personnummer|\bfnr\b|d-nummer", re.IGNORECASE)),
+    ("age", re.compile(r"^\W*alder\W*$", re.IGNORECASE)),
+    ("date", re.compile(r"f.dselsdato|^\W*dato\W*$|vedtaksdato|^\W*dato for", re.IGNORECASE)),
+    ("email", re.compile(r"e-?post", re.IGNORECASE)),
+    ("phone", re.compile(r"telefon|mobil|\btlf\b", re.IGNORECASE)),
+    ("postal", re.compile(r"postnummer", re.IGNORECASE)),
+]
+_VALUE_KIND = [
+    ("email", re.compile(r"^[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)+$")),
+    ("age", re.compile(r"^\d{1,3}[ \t]*(?:år|-åring)\b.*$", re.IGNORECASE)),
+    ("date", re.compile(rf"^(?:\d{{1,2}}\.[ \t]?\d{{1,2}}\.[ \t]?\d{{2,4}}|\d{{1,2}}\.?[ \t]+(?:{gates._MONTHS})[ \t]+\d{{4}}|\d{{4}}-\d{{2}}-\d{{2}})$", re.IGNORECASE)),
+    ("fnr", re.compile(r"^\d{6}[ \-]?\d{5}$")),
+    ("phone", re.compile(r"^(?:\+47[ ]?)?\d{2}[ ]?\d{2}[ ]?\d{2}[ ]?\d{2}$")),
+]
+_CONTRADICTS = {"fnr": {"age", "date", "email", "phone"}, "age": {"fnr", "date", "email"}, "date": {"fnr", "age", "email"},
+                "email": {"fnr", "age", "date", "phone"}, "phone": {"age", "date", "email"}, "postal": {"age", "date", "email", "fnr"}}
+
+
+def _kind(table, text: str) -> Optional[str]:
+    for kind, rx in table:
+        if rx.search(text.strip()):
+            return kind
+    return None
+
+
+def header_value_conflicts(text: str) -> List[dict]:
+    """A table cell, or the value of a `Label: value` line, whose type contradicts its header (`Fødselsnummer | 19 år`)."""
+    findings: List[dict] = []
+    lines = text.split("\n")
+    header: Optional[List[str]] = None
+    for i, line in enumerate(lines):
+        if "|" in line and line.count("|") >= 2:
+            cells = [c.strip().strip("*").strip() for c in line.strip().strip("|").split("|")]
+            nxt = lines[i + 1] if i + 1 < len(lines) else ""
+            if re.match(r"^\s*\|?[\s:|\-]+\|?\s*$", nxt) and "-" in nxt:
+                header = cells
+                continue
+            if re.match(r"^\s*\|?[\s:|\-]+\|?\s*$", line):
+                continue
+            if header and len(header) == 2 and len(cells) >= 2:
+                pairs = [(cells[0], cells[1])]   # a key | value table: the first cell is the label
+            else:
+                pairs = list(zip(header or [], cells))
+            for head, value in pairs:
+                hk, vk = _kind(_HEADER_KIND, head), _kind(_VALUE_KIND, value)
+                if hk and vk and vk in _CONTRADICTS.get(hk, set()):
+                    findings.append({"code": "cell_contradicts_its_header", "detail": f"{head} | {value}", "quote": value})
+        else:
+            header = None
+            m = re.match(r"^\s*(?:[-*•]\s*)?\**([A-ZÆØÅ][^\n:|]{0,40}?)\**\s*:\s*\**\s*(.+?)\s*$", line)
+            if m:
+                hk, vk = _kind(_HEADER_KIND, m.group(1)), _kind(_VALUE_KIND, m.group(2).strip("*. "))
+                if hk and vk and vk in _CONTRADICTS.get(hk, set()):
+                    findings.append({"code": "cell_contradicts_its_header", "detail": f"{m.group(1)}: {m.group(2)}",
+                                     "quote": m.group(2)})
+    return findings
+
+
+# -- 8. script and language -------------------------------------------------------------------------------------------------
+
+def non_latin_script(text: str) -> List[dict]:
+    """Letters of another script (Chinese, Cyrillic, Arabic ...) or the replacement character in a Norwegian document."""
+    bad = []
+    for i, ch in enumerate(text):
+        if ch == "\ufffd":
+            bad.append((i, ch))
+        elif ord(ch) > 0x24F and unicodedata.category(ch).startswith("L") and not unicodedata.name(ch, "").startswith("LATIN"):
+            bad.append((i, ch))
+    if not bad:
+        return []
+    i = bad[0][0]
+    return [{"code": "non_latin_script", "detail": "".join(c for _i, c in bad[:12]), "quote": text[max(0, i - 15):i + 15]}]
+
+
+# English function and report words that are not Norwegian. The list is short on purpose: a word that is also a
+# Norwegian word (`and`, `by`, `have`, `case`) would reject real text. Measured on gold_v2.
+ENGLISH_STOPLIST = frozenset(
+    "within the with which however shall would should because therefore although between regarding pursuant hereby whereas "
+    "their these those been please your".split())
+_ENGLISH_RX = re.compile(r"(?<![\wæøåÆØÅ])(" + "|".join(sorted(ENGLISH_STOPLIST)) + r")(?![\wæøåÆØÅ\-])")
+
+
+def english_words(text: str) -> List[dict]:
+    """English words (lower case, from a short stoplist) in Norwegian running text."""
+    hits = [m for m in _ENGLISH_RX.finditer(text)]
+    if not hits:
+        return []
+    m = hits[0]
+    return [{"code": "english_words", "detail": sorted({h.group(1) for h in hits}),
+             "quote": text[max(0, m.start() - 20):m.end() + 20]}]
+
+
+def text_checks(text: str, names: Sequence[str]) -> List[dict]:
+    """The text-only consistency checks added after the second reading of the benchmark (spouse, account, company number, header, script, language)."""
+    return (spouse_conflicts(text, names) + account_conflicts(text, names) + org_number_conflicts(text)
+            + header_value_conflicts(text) + non_latin_script(text) + english_words(text))
 
 
 # -- all of them ----------------------------------------------------------------------------------------------
