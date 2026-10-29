@@ -1,0 +1,58 @@
+# E1 experiment config: the prompt and recipe of the v2 teacher (configs/config_v2.yaml),
+# copied here because configs/ is not edited. Paths are relative to experiments/.
+model:
+  name: "Qwen/Qwen3.5-9B"
+  max_seq_length: 2048
+  load_in_4bit: true
+  bnb_4bit_compute_dtype: "float16"
+  bnb_4bit_quant_type: "nf4"
+  bnb_4bit_use_double_quant: true
+  trust_remote_code: true
+
+lora:
+  r: 64
+  lora_alpha: 128
+  lora_dropout: 0.05
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+  task_type: "CAUSAL_LM"
+  bias: "none"
+
+dataset:
+  upsample_annotated: 6        # slice documents are the only source for most types
+  seed: 42
+
+taxonomy_file: "../data/synthetic/taxonomy.json"
+
+training:
+  num_train_epochs: 1
+  gradient_accumulation_steps: 32   # sequences per optimiser step (batch size 1 per micro-step)
+  learning_rate: 1.0e-4
+  weight_decay: 0.01
+  warmup_ratio: 0.03
+  lr_scheduler_type: "cosine"
+  max_grad_norm: 0.3
+
+prompt:
+  describe_types: false
+  emit_empty: false
+  system_instruction: |
+    You are a precise Named Entity Recognition (NER) system for Norwegian texts (Bokmal/Nynorsk).
+    Extract personally identifiable information and sensitive data of the requested types.
+
+    RULES:
+    1. Extract only the entity types listed in the request
+    2. Copy each span exactly as it appears in the text (verbatim)
+    3. Include only types that occur; omit types with no matches
+    4. Do NOT hallucinate or invent entities
+    5. Output ONLY valid JSON mapping each type to a list of distinct strings
+
+  user_template: |
+    Extract entities from this Norwegian text. Return JSON with entity types as keys and arrays of extracted strings as values.
+
+    Entity types to extract:
+    {entity_types}
+
+    Text:
+    {text}
+
+  assistant_prefix: ""
