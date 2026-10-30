@@ -47,8 +47,16 @@ rank = int(os.environ.get("RANK", 0)); world = int(os.environ.get("WORLD_SIZE", 
 local = int(os.environ.get("LOCAL_RANK", 0))
 torch.cuda.set_device(local if not os.environ.get("E1_SAME_GPU") else 0)
 if world > 1:
-    dist.init_process_group(os.environ.get("E1_BACKEND", "nccl"))
+    # a collective that waits longer than this raises instead of hanging until the session dies
+    import datetime
+    dist.init_process_group(os.environ.get("E1_BACKEND", "nccl"), timeout=datetime.timedelta(minutes=15))
 dev = torch.device("cuda", local if not os.environ.get("E1_SAME_GPU") else 0)
+
+
+def host_mem():  # GB available on the host, GB resident in this process
+    mi = dict(l.split(":", 1) for l in open("/proc/meminfo"))
+    st = dict(l.split(":", 1) for l in open("/proc/self/status"))
+    return int(mi["MemAvailable"].split()[0]) / 2**20, int(st["VmRSS"].split()[0]) / 2**20
 
 
 def log(*a):
@@ -226,7 +234,7 @@ if args.check_fla:
     sys.exit(0)
 
 opt = bnb.optim.AdamW8bit(params, lr=args.lr, weight_decay=0.01, betas=(0.9, 0.999))
-# trainer-version: kernel-switch
+# trainer-version: kernel-switch watchdog
 scaler = torch.amp.GradScaler("cuda", init_scale=2.0 ** 8)
 warm = max(1, int(round(args.warmup * total_steps)))
 
@@ -336,7 +344,8 @@ while state["step"] < total_steps_run:
     if state["step"] % args.log_every == 0:
         log(f"step {state['step']}/{total_steps}  loss {ml:.4f}  gn {float(gn):.2f}  lr {lr_at(s):.2e}  "
             f"{dt:.1f}s/step  {ntok/dt:.0f} tok/s  scale {scaler.get_scale():.0f}  "
-            f"peak {torch.cuda.max_memory_allocated()/2**30:.1f} GB  elapsed {(time.time()-T0)/3600:.2f} h")
+            f"peak {torch.cuda.max_memory_allocated()/2**30:.1f} GB  host avail {host_mem()[0]:.1f} GB rss {host_mem()[1]:.1f} GB  "
+            f"elapsed {(time.time()-T0)/3600:.2f} h")
     if time.time() - last_ckpt > args.ckpt_min * 60:
         save_ckpt(); last_ckpt = time.time()
 
