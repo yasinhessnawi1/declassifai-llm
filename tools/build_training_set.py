@@ -624,7 +624,7 @@ def main() -> None:
         manifest["teacher_scope"] = {
             "trusted": trust["trusted"], "scoped_out": trust["scoped_out"],
             "corpus_override": sorted(override),
-            "example_scope": scope + (sorted(NON_PII_TYPES) if args.field_labels else []),
+            "example_scope": sorted(set(scope) | (set(NON_PII_TYPES) if args.field_labels else set())),
             "removed_spans_of_scoped_out_types": sum(
                 len(v) for r in teacher for t, v in r["output"].items() if t not in scope),
         }
