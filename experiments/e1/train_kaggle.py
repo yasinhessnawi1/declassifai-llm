@@ -17,6 +17,7 @@ before the session limit.
 """
 import argparse, glob, json, math, os, random, shutil, signal, subprocess, sys, time
 
+import ctypes
 import torch
 import torch.distributed as dist
 from torch.utils.checkpoint import checkpoint
@@ -27,6 +28,7 @@ ap.add_argument("--out", required=True)
 ap.add_argument("--resume-glob", nargs="*", default=[], help="globs of dirs holding step_*/ checkpoints")
 ap.add_argument("--hours", type=float, default=11.0, help="stop cleanly after this many hours of wall time")
 ap.add_argument("--ckpt-min", type=float, default=30.0)
+ap.add_argument("--min-host-gb", type=float, default=4.0, help="save and exit for a restart below this much free host memory")
 ap.add_argument("--max-steps", type=int, default=0, help="stop after this many steps in total (probe)")
 ap.add_argument("--teacher-docs", type=int, default=0, help="0 = all; else sample this many teacher rows, length-stratified; all slice rows kept")
 ap.add_argument("--loss", choices=["full", "assistant"], default="full", help="full = every token (as the first teacher), assistant = answer tokens only")
@@ -43,6 +45,8 @@ ap.add_argument("--log-every", type=int, default=1)
 args = ap.parse_args()
 
 T0 = time.time()
+RESTART_RC = 75
+_libc = ctypes.CDLL("libc.so.6")
 rank = int(os.environ.get("RANK", 0)); world = int(os.environ.get("WORLD_SIZE", 1))
 local = int(os.environ.get("LOCAL_RANK", 0))
 torch.cuda.set_device(local if not os.environ.get("E1_SAME_GPU") else 0)
@@ -234,7 +238,7 @@ if args.check_fla:
     sys.exit(0)
 
 opt = bnb.optim.AdamW8bit(params, lr=args.lr, weight_decay=0.01, betas=(0.9, 0.999))
-# trainer-version: kernel-switch watchdog
+# trainer-version: kernel-switch watchdog memexit
 scaler = torch.amp.GradScaler("cuda", init_scale=2.0 ** 8)
 warm = max(1, int(round(args.warmup * total_steps)))
 
@@ -316,6 +320,17 @@ while state["step"] < total_steps_run:
     if time.time() - T0 + avg * 1.5 + 120 > budget or stop["flag"]:
         log("time budget reached (or SIGTERM); saving and stopping cleanly")
         break
+    # host memory grows ~3 GB/h per rank on Kaggle (seen 30.10); before it runs out, save and exit with
+    # RESTART_RC so the notebook starts a fresh process from this checkpoint (both ranks agree on it)
+    low = torch.tensor(float(host_mem()[0] < args.min_host_gb), device=dev)
+    if world > 1:
+        dist.all_reduce(low)
+    if low.item() > 0:
+        log(f"host memory below {args.min_host_gb} GB; saving and exiting for a restart")
+        save_ckpt()
+        if world > 1:
+            dist.destroy_process_group()
+        sys.exit(RESTART_RC)
     t_step = time.time()
     for g in opt.param_groups:
         g["lr"] = lr_at(s)
@@ -337,6 +352,7 @@ while state["step"] < total_steps_run:
     scaler.unscale_(opt)
     gn = torch.nn.utils.clip_grad_norm_(params, 0.3)
     scaler.step(opt); scaler.update(); opt.zero_grad(set_to_none=True)
+    _libc.malloc_trim(0)
     dt = time.time() - t_step; step_times.append(dt)
     state["step"] += 1; state["train_seconds"] += dt; state["tokens"] += ntok
     ml = loss_sum.item() / args.accum
