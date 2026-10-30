@@ -2221,7 +2221,13 @@ def _item_blocks(record: Record, planned: Sequence[PlannedValue],
             # `Label: value` table the model would copy: pilot v3 mirrored the
             # old `- Fødselsnummer: ...` lines into a 33-row table.
             hint = f" ({pv.hint})" if pv.hint else ""
-            value_lines.append(f"- «{pv.value}» – {pv.field_label.lower()}{hint}")
+            if pv.type == "GENDER":
+                # Left as a bare field the word is dropped; it has to stand in a description of the person.
+                value_lines.append(f"- «{pv.value}» – {pv.field_label.lower()}{hint}: ordet skal stå i en "
+                                   f"beskrivelse av personen, for eksempel «en {pv.value} som ...» eller «Navn er "
+                                   f"en {pv.value}», aldri som et eget felt")
+            else:
+                value_lines.append(f"- «{pv.value}» – {pv.field_label.lower()}{hint}")
             manifest.append(f"VALUE|{pv.type}|{pv.value}")
         elif pv.strategy == "seeded":
             clause_lines.append(f"- «{pv.value}» – {rng.choice(_POSITION_HINTS)}")
@@ -2558,45 +2564,84 @@ def build_repair_prompt(record: Record, draft: str, missing: List[str]) -> str:
     return prompt + "\n" + MANIFEST_SENTINEL + "\n" + "\n".join(manifest)
 
 
-def build_insert_prompt(record: Record, draft: str, value: str) -> str:
-    """Ask for one new sentence that holds the single missing value, to be placed in the draft as it stands.
+def build_insert_prompt(record: Record, draft: str, values) -> str:
+    """Ask for new sentences that hold the missing values, to be placed in the draft as it stands.
 
-    A section that lost one planned value used to be written out again whole (`build_repair_prompt`), and
+    A section that lost a planned value used to be written out again whole (`build_repair_prompt`), and
     the rewrite sometimes dropped the value again or changed another one: of the 731 section G2 failures
     in the first benchmark run, 267 were a second try at the same repair. Here the draft is kept
-    byte for byte; the model writes only the sentence, `insert_sentence` places it, and the section goes
-    through every gate again.
+    byte for byte; the model writes only a sentence per missing value, `insert_sentences` places them, and
+    the section goes through every gate again. A repair adds a value verbatim and never rewrites text.
 
     Args:
         record: The record the section belongs to.
         draft: The section as it stands (shown, not rewritten).
-        value: The planned string that is missing; it must stand in the new sentence character for character.
+        values: The planned string that is missing, or the list of them; each must stand in its own new
+            sentence character for character.
 
     Returns:
         The prompt, with a mock manifest after `MANIFEST_SENTINEL`.
     """
+    values = [values] if isinstance(values, str) else list(values)
     form_name = "bokmål" if record.form == "nb" else "nynorsk"
-    pv = next((p for p in record.planned if p.value == value), None)
-    negative = value in {neg.text for neg in record.planted_negatives}
-    if negative:
-        what = "en nøytral formulering som skal stå ordrett som en egen setning"
-    elif pv is not None and pv.anchor:
-        what = f"rolleordet til {pv.anchor}, rett foran eller rett etter navnet (for eksempel «{value} {pv.anchor}»)"
-    elif pv is not None and pv.value_kind == "value":
-        what = pv.field_label + (f" ({pv.hint})" if pv.hint else "")
+    negative_texts = {neg.text for neg in record.planted_negatives}
+    subject = record.person.full_name if getattr(record, "person", None) is not None else None
+    lines, manifest = [], [f"SEED|{record.doc_seed}", "INSERT|1"]
+    for value in values:
+        pv = next((p for p in record.planned if p.value == value), None)
+        if value in negative_texts:
+            what = "en nøytral formulering som skal stå ordrett som en egen setning"
+        elif pv is not None and pv.anchor:
+            what = (f"rolleordet til {pv.anchor}, rett foran eller rett etter navnet "
+                    f"(for eksempel «{value} {pv.anchor}»)")
+        elif pv is not None and pv.type == "GENDER":
+            who = subject if pv.party in (None, "subject") else (pv.hint or "personen")
+            who = who or "hovedpersonen"
+            what = f"kjønnet til {who}, som del av en beskrivelse av personen (for eksempel «{who} er en {value}»)"
+        elif pv is not None and pv.value_kind == "value":
+            what = pv.field_label + (f" ({pv.hint})" if pv.hint else "")
+        else:
+            what = "en opplysning om hovedpersonen, i en hel setning"
+        lines.append(f"- {what}: «{value}»")
+        manifest.append(f"MISSING|{value}")
+        if pv is not None and pv.anchor:
+            manifest.append(f"ROLE|{value}|{pv.anchor}")
+    block = "\n".join(lines)
+    if len(values) == 1:
+        task = (f"Skriv EN ny setning (høyst 30 ord) som passer inn i teksten over og som inneholder «{values[0]}» "
+                "ordrett. ")
+        end = "Svar bare med setningen."
     else:
-        what = "en opplysning om hovedpersonen, i en hel setning"
+        task = (f"Skriv {len(values)} nye setninger, én per punkt og i samme rekkefølge (høyst 30 ord hver), som "
+                "passer inn i teksten over. Hver setning skal inneholde sin verdi ordrett, tegn for tegn. ")
+        end = "Svar bare med setningene, én setning per linje, uten nummer og uten punkttegn."
     prompt = (
-        f"Nedenfor er en del av et dokument på {form_name}. Det mangler én ting som må stå ORDRETT, tegn for tegn: "
-        f"{what}: «{value}»\n\n{DRAFT_OPEN}\n{draft}\n{DRAFT_CLOSE}\n\n"
-        "Oppgave: Skriv EN ny setning (høyst 30 ord) som passer inn i teksten over og som inneholder "
-        f"«{value}» ordrett. Ikke gjenta noe som står i teksten, ikke skriv nye navn, datoer eller tall, og "
-        "ikke legg til noe annet om personen. Svar bare med setningen."
+        f"Nedenfor er en del av et dokument på {form_name}. Det mangler "
+        f"{'én ting' if len(values) == 1 else 'noe'} som må stå ORDRETT, tegn for tegn:\n{block}\n\n"
+        f"{DRAFT_OPEN}\n{draft}\n{DRAFT_CLOSE}\n\n"
+        f"Oppgave: {task}Ikke gjenta noe som står i teksten, ikke skriv nye navn, datoer eller tall, og "
+        f"ikke legg til noe annet om personen. {end}"
     )
-    manifest = [f"SEED|{record.doc_seed}", "INSERT|1", f"MISSING|{value}"]
-    if pv is not None and pv.anchor:
-        manifest.append(f"ROLE|{value}|{pv.anchor}")
     return prompt + "\n" + MANIFEST_SENTINEL + "\n" + "\n".join(manifest)
+
+
+def insert_sentences(draft: str, reply: str, values: Sequence[str]) -> str:
+    """Place the sentences a model wrote for the missing values in a section draft.
+
+    Each value takes the first reply line that holds it verbatim; a line that holds none of them is ignored,
+    so what is added is always a sentence with a value the section needs. The draft is otherwise untouched.
+    """
+    lines = [re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", ln).strip().strip("«»\"") for ln in reply.splitlines()]
+    lines = [ln for ln in lines if ln]
+    result = draft
+    used: Set[int] = set()
+    for value in values:
+        for i, ln in enumerate(lines):
+            if i not in used and value in ln:
+                used.add(i)
+                result = insert_sentence(result, ln)
+                break
+    return result
 
 
 def insert_sentence(draft: str, sentence: str) -> str:
@@ -2685,6 +2730,11 @@ def build_section_prompt(record: Record, plan: "sections_mod.SectionPlan", k: in
                 "og ikke skriv noen hilsen, signatur, avslutning eller oppsummering"
                 + (" – bortsett fra at dette er siste del, så dokumentet avsluttes her på den måten sjangeren krever."
                    if last else " – dokumentet fortsetter i neste del."))
+    role.append("Har du ikke mer nytt å skrive i denne delen, så skriv den kortere: fyll aldri på med fakta, "
+                "hendelser eller setninger som allerede står i tidligere deler.")
+    if section.avoid:
+        role.append("Disse formuleringene står allerede i tidligere deler og skal ikke skrives igjen: "
+                    + "; ".join(f"«{ph[:140]}»" for ph in section.avoid[:3]) + ".")
     if not items and not negatives:
         role.append("Denne delen har ingen oppgitte verdier: skriv nøytral saksbehandlingstekst som passer til "
                     "rollen, uten nye personopplysninger.")
@@ -2937,8 +2987,9 @@ class GenerationConfig:
     recall_tagger: Optional[object] = None  # a `gendoc_recall` tagger (RecallTagger / MockTagger); None: no recall auditor
     recall_max_new_tokens: int = 320
     restatement_check: bool = False  # G19_restatement: one targeted model call per document (the CLI turns it on)
-    insert_repair: bool = True  # a section missing exactly one value gets that value inserted in a sentence of its own
+    insert_repair: bool = True  # a section missing values gets them inserted in sentences of their own (never rewritten)
     insert_max_new_tokens: int = 110
+    cross_section_repeat_factor: float = 3.0  # a section is refused at this multiple of `repetition_threshold` against earlier sections
     recall_types: List[str] = field(default_factory=list)  # the type names `validate_labels` allows
 
 
@@ -3004,6 +3055,7 @@ class DocState:
     restate_log: Optional[dict] = None  # what the check asked, answered and added (kept for the metadata)
     restate_added: List[Tuple[str, str]] = field(default_factory=list)  # `(type, span)` the check labelled
     restate_seconds: float = 0.0
+    surfaces: Dict[str, str] = field(default_factory=dict)  # planned identifier/date -> the other valid form the text wrote
 
 
 def _doc_seed(base_seed: int, idx: int, attempt: int) -> int:
@@ -3046,6 +3098,7 @@ def new_attempt_record(state: DocState, base_seed: int, taxonomy_index: Dict[str
     state.restate_added = []
     state.restate_seconds = 0.0
     state.meta_removed = {}
+    state.surfaces = {}
     state.section_plan = None
     state.queued = set()
     plan = state.plan
@@ -3224,6 +3277,48 @@ def _record_with_roles(record: "Record", surfaces: Dict[str, str]) -> "Record":
     return dataclasses.replace(record, planned=planned)
 
 
+def _diagnose_missing(planned: Sequence[PlannedValue], missing: Sequence[str], text: str) -> List[dict]:
+    """How the model handled each planned string G2 did not find: another form, other words, left out (see `gates.diagnose_missing`)."""
+    by_value = {pv.value: pv for pv in planned if pv.value}
+    out = []
+    for value in missing:
+        pv = by_value.get(value)
+        if pv is None:
+            out.append({"value": value, "type": "NEGATIVE", "class": "negative", "found": None})
+        else:
+            out.append(gates.diagnose_missing(value, pv.type, pv.value_kind, text))
+    return out
+
+
+def _surface_forms(planned: Sequence[PlannedValue], text: str) -> Dict[str, str]:
+    """Planned identifiers and dates the text writes in another valid surface form: `{planned: written}`.
+
+    An IBAN in groups of four, an account number without its dots, `891 920 210 MVA`, a phone number with or
+    without `+47`, `8. juni 2024` for `08.06.2024` is the planned value; its label takes the form that was
+    written (`gates.surface_variant`: identical digits or letters, or the identical calendar date). A form
+    that two planned values would share, or that is itself another planned string, is not taken.
+    """
+    planned_values = {pv.value for pv in planned if pv.value}
+    forms: Dict[str, str] = {}
+    for pv in planned:
+        if not pv.value or pv.value_kind != "value" or pv.anchor or pv.value in text:
+            continue
+        written = gates.surface_variant(pv.value, pv.type, text)
+        if written and written not in planned_values:
+            forms[pv.value] = written
+    counts = collections.Counter(forms.values())
+    return {planned_value: written for planned_value, written in forms.items() if counts[written] == 1}
+
+
+def _record_with_surfaces(record: Record, forms: Dict[str, str]) -> Record:
+    """The record with each planned value that was written in another form replaced by that form."""
+    if not forms:
+        return record
+    planned = [dataclasses.replace(pv, value=forms[pv.value]) if pv.value in forms and not pv.anchor else pv
+               for pv in record.planned]
+    return dataclasses.replace(record, planned=planned)
+
+
 def _verbatim_with_roles(planned_values: Sequence[str], role_values: Sequence[str],
                          negative_texts: Sequence[str], text: str) -> Tuple[bool, List[str]]:
     """G2 over the literals, the negatives and the role words.
@@ -3307,11 +3402,16 @@ def evaluate_candidate(
     if not length_ok:
         return fail("G10_length", {"length": length, "band_max": record.length_band[1],
                                    "hard_max": config.hard_max_chars})
+    # In a sectioned document the form fields and headings that legitimately repeat from section to section
+    # are not counted; the threshold for prose is the same one.
     repetition_ok, repetition = gates.gate_internal_repetition(
-        clean_text, config.repetition_threshold, exempt=clause_literals)
+        gates.prose_lines(clean_text) if state.section_plan is not None else clean_text,
+        config.repetition_threshold, exempt=clause_literals)
     if not repetition_ok:
-        return fail("G12_repetition", {"repeat_8gram_share": repetition,
-                                       "threshold": config.repetition_threshold})
+        detail = {"repeat_8gram_share": repetition, "threshold": config.repetition_threshold}
+        if state.section_plan is not None:
+            detail["breakdown"] = gates.repetition_breakdown([sec.text for sec in state.section_plan.sections])
+        return fail("G12_repetition", detail)
     literal_values = [
         pv.value for pv in record.planned
         if pv.value is not None and (pv.value_kind == "value" or pv.strategy == "seeded")
@@ -3325,6 +3425,15 @@ def evaluate_candidate(
     # relabelled copy, so the labels, the G7 role sweep and the accepted result all use the surface.
     _specs, role_surfaces = _relabelled_roles(_role_specs(record), clean_text)
     record = _record_with_roles(record, role_surfaces)
+    # An identifier or date written in another valid surface form stays the planned value (checksums are
+    # read from the planned form); its label takes the written form.
+    checksum_record = record
+    value_surfaces = _surface_forms(record.planned, clean_text)
+    if value_surfaces:
+        record = _record_with_surfaces(record, value_surfaces)
+        state.surfaces.update(value_surfaces)
+        state.gate_log.append({**stage_tag, "stage": "surface_forms", "ok": True,
+                               "detail": [{"planned": a, "written": b} for a, b in value_surfaces.items()]})
     literal_values = [
         pv.value for pv in record.planned
         if pv.value is not None and (pv.value_kind == "value" or pv.strategy == "seeded")
@@ -3344,7 +3453,8 @@ def evaluate_candidate(
     missing_marks = [pv.type for pv in record.planned if pv.strategy == "marked" and pv.type not in marked_spans]
     if not g2_ok or missing_marks:
         state.gate_log.append({**stage_tag, "stage": "G2_verbatim", "ok": False,
-                               "detail": {"missing_values": g2_missing, "missing_marked_types": missing_marks}})
+                               "detail": {"missing_values": g2_missing, "missing_marked_types": missing_marks,
+                                          "diagnosis": _diagnose_missing(record.planned, g2_missing, clean_text)}})
         # A 600-character note plants five values and a case file plants
         # twenty-five; allowing the same two missing values in both meant every
         # case file was discarded for one inflected string out of twenty-five,
@@ -3403,7 +3513,7 @@ def evaluate_candidate(
     if not g3_ok:
         return fail("G3_name_collision", g3_hits)
 
-    tier_a_findings = build_tier_a_findings(record)
+    tier_a_findings = build_tier_a_findings(checksum_record)
     g4_ok, g4_bad = gates.gate_identifier_checksums(tier_a_findings)
     if not g4_ok:
         return fail("G4_checksum", g4_bad)
@@ -3682,7 +3792,9 @@ def evaluate_section(
         return fail("G0_placeholder", placeholder_hits)
     field_defects = review.field_value_defects(clean)
     if field_defects:
-        return fail("G18_record_defect", field_defects)
+        return fail("G18_record_defect", [
+            {**d, "line": next((ln.strip()[:160] for ln in clean.split("\n") if d["match"] in ln), None)}
+            for d in field_defects])
     section_max = min(config.hard_max_chars, 2 * section.chars[1] + 800)
     length_ok, length = gates.gate_length(clean, section_max)
     if not length_ok:
@@ -3692,6 +3804,18 @@ def evaluate_section(
     if not repetition_ok:
         return fail("G12_repetition", {"repeat_8gram_share": repetition,
                                        "threshold": config.repetition_threshold})
+
+    # Prose that restates what an earlier accepted section already says is refused here, while only this
+    # section has to be written again; at the join the same repeats cost the document a section redo each.
+    earlier_prose = "\n\n".join(sec.text for sec in plan.sections[:k] if sec.text)
+    if earlier_prose and section_repeat_threshold(config) is not None:
+        repeat_share, repeat_phrases = gates.cross_section_repeat(
+            earlier_prose, clean, exempt=_seeded_clause_literals(record))
+        if repeat_share > section_repeat_threshold(config):
+            section.avoid = repeat_phrases
+            return fail("G12_cross_section", {"repeat_8gram_share": round(repeat_share, 4),
+                                              "threshold": section_repeat_threshold(config),
+                                              "phrases": repeat_phrases})
 
     repeated_lists = gates.degenerate_lists(clean)
     if repeated_lists:
@@ -3714,6 +3838,15 @@ def evaluate_section(
     role_specs = [{**spec, "word": role_surfaces.get(spec["word"], spec["word"])} for spec in _role_specs(record)]
     planned = [dataclasses.replace(pv, value=role_surfaces[pv.value])
                if pv.anchor and pv.value in role_surfaces else pv for pv in planned]
+    value_surfaces = _surface_forms(planned, clean)
+    if value_surfaces:
+        planned = [dataclasses.replace(pv, value=value_surfaces[pv.value])
+                   if pv.value in value_surfaces and not pv.anchor else pv for pv in planned]
+        state.surfaces.update(value_surfaces)
+        entry = {**tag, "stage": "surface_forms", "ok": True,
+                 "detail": [{"planned": a, "written": b} for a, b in value_surfaces.items()]}
+        state.gate_log.append(entry)
+        section.log.append(entry)
     literals = [pv.value for pv in planned
                 if pv.value is not None and (pv.value_kind == "value" or pv.strategy == "seeded")]
     g2_ok, g2_missing = _verbatim_with_roles(
@@ -3730,12 +3863,15 @@ def evaluate_section(
     missing_marks = [pv.type for pv in planned if pv.strategy == "marked" and pv.type not in marked_spans]
     if not g2_ok or missing_marks:
         entry = {**tag, "stage": "G2_verbatim", "ok": False,
-                 "detail": {"missing_values": g2_missing, "missing_marked_types": missing_marks}}
+                 "detail": {"missing_values": g2_missing, "missing_marked_types": missing_marks,
+                            "diagnosis": _diagnose_missing(planned, g2_missing, clean)}}
         state.gate_log.append(entry)
         section.log.append(entry)
         # A section lists up to seven items, so two missing is the same share as a quarter of the
         # list; the allowance follows the list, as a whole document's does, up to four.
-        allowance = min(4, max(config.repair_max_missing, (len(literals) + len(negative_texts)) // 2))
+        n_listed = len(literals) + len(negative_texts)
+        allowance = (min(5, max(config.repair_max_missing, math.ceil(0.6 * n_listed))) if config.insert_repair
+                     else min(4, max(config.repair_max_missing, n_listed // 2)))
         if (not missing_marks and len(g2_missing) <= allowance
                 and section.repairs < config.max_repairs):
             return "repair", g2_missing
@@ -3752,7 +3888,7 @@ def evaluate_section(
     tabular_ok, tabular_hits = gates.gate_tabular_dump(clean, literals + negative_texts)
     if not tabular_ok:
         return fail("G13_tabular", tabular_hits)
-    everything = _document_literals(record)
+    everything = _document_literals(record) + list(value_surfaces.values())
     # Every planted role word of the document is checked in every section: a section that uses
     # another section's word for someone else is as wrong as one that misuses its own.
     roles_ok, role_hits = gates.gate_identifier_roles(
@@ -3771,6 +3907,15 @@ def evaluate_section(
     section.log.append(entry)
     section.raw, section.text = text, clean
     return "ok", None
+
+
+def section_repeat_threshold(config: "GenerationConfig") -> Optional[float]:
+    """Share of a section's 8-word windows that may already stand in the earlier sections (None: no check).
+
+    The document's threshold for prose is `config.repetition_threshold`; this earlier check is three times that, so
+    it refuses a section that is plainly a copy and leaves the borderline cases to the join.
+    """
+    return config.cross_section_repeat_factor * config.repetition_threshold if config.cross_section_repeat_factor else None
 
 
 def _token_budget(config: GenerationConfig, max_chars: int) -> int:
@@ -4163,7 +4308,8 @@ def run_generation(
 
     def _section_keep(st: DocState, k: int) -> List[str]:
         sec = st.section_plan.sections[k]
-        return ([st.record.planned[i].value for i in sec.items if st.record.planned[i].value]
+        return ([st.surfaces.get(st.record.planned[i].value, st.record.planned[i].value)
+                 for i in sec.items if st.record.planned[i].value]
                 + [st.record.planted_negatives[j].found for j in sec.negatives])
 
     for st in states:
@@ -4196,8 +4342,8 @@ def run_generation(
             elif kind == "section_insert":
                 k, missing = payload
                 sec = st.section_plan.sections[k]
-                prompts.append(build_insert_prompt(st.record, sec.draft, missing[0]))
-                budgets.append(config.insert_max_new_tokens)
+                prompts.append(build_insert_prompt(st.record, sec.draft, missing))
+                budgets.append(min(4, len(missing)) * config.insert_max_new_tokens)
             elif kind == "section_audit_repair":
                 k, findings, _attempt = payload
                 sec = st.section_plan.sections[k]
@@ -4335,7 +4481,7 @@ def run_generation(
                 st.section_calls += 1
                 if kind == "section_insert":
                     # the model wrote one sentence; the section is its draft with that sentence placed in it
-                    text = insert_sentence(sec.draft, text) if finished else sec.draft
+                    text = insert_sentences(sec.draft, text, payload[1]) if finished else sec.draft
                     finished = True
                 outcome, missing = evaluate_section(
                     st, k, text, finished, taxonomy_index=taxonomy_index, place_names=place_names,
@@ -4352,10 +4498,9 @@ def run_generation(
                     st.queued.discard(k)
                     _advance(st)
                 elif outcome == "repair":
-                    # One missing value: only that value is put back, in a sentence of its own, and only
-                    # on the first repair of the section; a second miss falls back to the rewrite.
-                    use_insert = (config.insert_repair and len(missing) == 1 and kind in ("section",)
-                                  and sec.repairs == 0)
+                    # Missing values are put back in sentences of their own, the draft kept as it is; the
+                    # whole section is written out again only when insertion is switched off.
+                    use_insert = config.insert_repair and kind in ("section", "section_insert")
                     sec.repairs += 1
                     sec.repairs_total += 1
                     if use_insert:
@@ -5636,6 +5781,10 @@ def build_parser() -> argparse.ArgumentParser:
                              "bank and name pools (see tools/gendoc_dataset.py)")
     parser.add_argument("--partition", default=dataset_mod.PARTITION_PATH,
                         help="benchmark/training partition file")
+    parser.add_argument("--profile-shares", default="", metavar="P=S,...",
+                        help="density-profile shares overriding the dataset's (for example case_file=0.4,dense=0.4,"
+                             "typical=0.2; unnamed profiles get none; must sum to 1), for smoke runs "
+                             "weighted to one kind of document")
     parser.add_argument("--sectioning", choices=["auto", "off", "always"], default="auto",
                         help="auto: generate dense and case-file documents, and any plan with more than "
                              f"{sections_mod.SECTION_ITEM_THRESHOLD} planned items, in sections of at most "
@@ -5721,6 +5870,14 @@ def merge_with_manifest(parser: argparse.ArgumentParser, cli: argparse.Namespace
 def load_context(args: argparse.Namespace) -> Optional[RunContext]:
     """Load the taxonomy, banks and pools a run draws from; None if the genre list is invalid."""
     mode = dataset_mod.MODES[args.dataset]
+    if getattr(args, "profile_shares", ""):
+        given = {k.strip(): float(v) for k, v in (item.split("=") for item in args.profile_shares.split(","))}
+        unknown = [k for k in given if k not in genres_mod.PROFILE_ORDER]
+        if unknown or abs(sum(given.values()) - 1.0) > 1e-6:
+            print(f"--profile-shares must name known profiles and sum to 1 (unknown: {unknown})", file=sys.stderr)
+            return None
+        shares = {name: given.get(name, 0.0) for name in genres_mod.PROFILE_ORDER}
+        mode = dataclasses.replace(mode, profile_shares=shares)
     taxonomy = data.load_taxonomy(args.taxonomy if os.path.exists(args.taxonomy) else None)
     full_bank = data.load_clause_bank(args.clause_bank if os.path.exists(args.clause_bank) else None)
     partition = dataset_mod.load_partition(args.partition)

@@ -258,6 +258,7 @@ class Section:
         audit_repairs: G11 repairs of this section.
         done: Whether `text` is accepted.
         log: Gate outcomes for this section.
+        avoid: Stretches the last attempt copied from earlier sections; the next attempt's prompt forbids them.
     """
 
     index: int
@@ -277,6 +278,7 @@ class Section:
     audit_repairs: int = 0
     done: bool = False
     log: List[dict] = field(default_factory=list)
+    avoid: List[str] = field(default_factory=list)
 
     @property
     def load(self) -> int:
@@ -438,6 +440,14 @@ def _bundles(record) -> List[dict]:
         for name, j in person_at.items():
             if name in pv.value:
                 uf.union(i, j)
+    # A gender word has a natural place only in a description of the person it belongs to (`en kvinne på ...`,
+    # `Navn (kvinne, 45 år)`), so it is planned in the section where that person's name stands.
+    subject_person = next((i for i, pv in enumerate(planned)
+                           if pv.type == "PERSON" and getattr(pv, "party", None) in (None, "subject")), None)
+    if subject_person is not None:
+        for i, pv in enumerate(planned):
+            if pv.type == "GENDER" and getattr(pv, "party", None) in (None, "subject"):
+                uf.union(i, subject_person)
     by_party: Dict[str, int] = {}
     for i, pv in enumerate(planned):
         party = getattr(pv, "party", None)
@@ -683,7 +693,7 @@ def repeated_section(texts: Sequence[str], n: int = 8) -> Optional[int]:
     seen: Set[Tuple[str, ...]] = set()
     counts = []
     for t in texts:
-        words = re.findall(r"\S+", t)
+        words = re.findall(r"\S+", gates.prose_lines(t))
         grams = [tuple(words[i:i + n]) for i in range(max(0, len(words) - n + 1))]
         counts.append(sum(1 for g in grams if g in seen))
         seen.update(grams)

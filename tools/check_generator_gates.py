@@ -72,6 +72,7 @@ from __future__ import annotations
 import argparse
 import collections
 import contextlib
+import dataclasses
 import glob
 import io
 import json
@@ -1148,6 +1149,8 @@ SECTION_CASES: Dict[int, Tuple[str, int]] = {
     10: ("clean", 0),
     11: ("clean_nn", 0),
     12: ("audit_elaboration", 1),
+    13: ("missing_value_all", 2),
+    14: ("date_other_format", 1),
 }
 _SECTION_GENRES = ["police_report", "nav_decision", "gp_referral", "dismissal_letter", "udi_decision",
                    "school_incident", "barnevern_concern", "mattilsynet_inspection"]
@@ -1188,7 +1191,9 @@ class SectionInjectingMock(MockBackend):
             name, target = SECTION_CASES.get(idx, ("clean", 0))
             k, n = (int(x) for x in re.search(r"SECTION\|(\d+)\|(\d+)\|", prompt).groups())
             droppable = [v for v in _values(prompt) + _values(prompt, "CLAUSE_SEEDED") if len(v) > 4]
-            wants = {"missing_value_repair": 1, "missing_value_section3": 3}.get(name, 0)
+            wants = {"missing_value_repair": 1, "missing_value_section3": 4, "missing_value_all": 4}.get(name, 0)
+            if name == "date_other_format" and not any(gates.plain_date(v) for v in _values(prompt)):
+                continue
             if (name.startswith("clean") or attempt != 1 or idx in self.fired or k < min(target, n - 1)
                     or len(droppable) < wants):
                 continue
@@ -1203,6 +1208,15 @@ class SectionInjectingMock(MockBackend):
             return _drop(text, prompt, 1), True
         if name == "missing_value_section3":
             return _drop(text, prompt, 3), True
+        if name == "missing_value_all":
+            return _drop(text, prompt, 99), True
+        if name == "date_other_format":
+            date_value = next(v for v in _values(prompt) if gates.plain_date(v))
+            d = gates.plain_date(date_value)
+            months = gates._MONTHS.split("|")
+            other = f"{d.day}. {months[d.month - 1]} {d.year}" if "." in date_value and date_value[2] == "." \
+                else f"{d.day:02d}.{d.month:02d}.{d.year}"
+            return text.replace(date_value, other), True
         if name == "category_heading":
             return "Helserelaterte opplysningar\n" + text, True
         if name == "neutral_heading_normalised":
@@ -1263,9 +1277,23 @@ def section_cases(taxonomy_index, clause_bank, partition, out_dir: str) -> Tuple
                       and section_fails[0]["section"] == k and plan.sections[k].repairs_total == 1
                       and all_once and not joined_fails)
         elif name == "missing_value_section3":
+            # three values lost: one insert pass puts all three back, the draft is not rewritten
+            passed = (base and k is not None and section_fails and section_fails[0]["stage"] == "G2_verbatim"
+                      and len(section_fails[0]["detail"]["missing_values"]) == 3
+                      and len(section_fails[0]["detail"]["diagnosis"]) == 3
+                      and section_fails[0]["section"] == k and plan.sections[k].repairs_total == 1
+                      and all_once and not joined_fails)
+        elif name == "missing_value_all":
+            # more lost than an insert pass may restore: the section is written again
             passed = (base and k is not None and section_fails and section_fails[0]["stage"] == "G2_verbatim"
                       and section_fails[0]["section"] == k and plan.sections[k].repairs_total == 0
                       and only_k_again and not joined_fails)
+        elif name == "date_other_format":
+            written = [f["written"] for e in st.gate_log if e.get("stage") == "surface_forms" for f in e["detail"]]
+            labelled = st.result["output"].get("DATE_TIME", []) if accepted else []
+            passed = (base and k is not None and not section_fails and not joined_fails and all_once
+                      and bool(written) and all(w in labelled and w in text for w in written)
+                      and bool(st.surfaces))
         elif name == "category_heading":
             first = section_fails[0] if section_fails else {}
             passed = (base and first.get("stage") == "G9_slot" and first.get("section") == k
@@ -1275,8 +1303,11 @@ def section_cases(taxonomy_index, clause_bank, partition, out_dir: str) -> Tuple
             passed = (base and not section_fails and not joined_fails and all_once
                       and "Nærmere om forholdene" not in text)
         elif name == "cross_section_repetition":
-            passed = (base and not section_fails and joined_fails and joined_fails[0]["stage"] == "G12_repetition"
-                      and plan.redos_after_join == 1 and only_k_again
+            # a section that copies an earlier one is refused on its own, before the join, and its next prompt
+            # names the copied stretch
+            passed = (base and section_fails and section_fails[0]["stage"] == "G12_cross_section"
+                      and section_fails[0]["section"] == k and section_fails[0]["detail"]["phrases"]
+                      and not joined_fails and only_k_again and plan.redos_after_join == 0
                       and gates.repetition_share(text) <= config.repetition_threshold)
         elif name == "invented_fnr":
             passed = (base and section_fails and section_fails[0]["stage"] == "G7_unplanned_pii"
@@ -3807,6 +3838,160 @@ def second_reading_checks(taxonomy_index, clause_bank: dict, partition: dict, go
            f"attempt={st.attempt} first={first(st)} regenerations={ {k: v for k, v in st_stats.items() if 'regenerations' in k} }")
     return ok
 
+def yield_checks(taxonomy_index, clause_bank: dict, partition: dict, gold_v2_glob: str) -> bool:
+    """Yield of case files and dense documents: surface forms, multi-value insertion, cross-section repetition."""
+    ok = True
+
+    def report(name: str, passed: bool, detail: str) -> None:
+        nonlocal ok
+        ok &= bool(passed)
+        print(f"{'PASS' if passed else 'FAIL'} yield {name:<52} {detail}")
+
+    # -- 1. the same identifier or date in another valid surface form is the planned value ----------------------
+    sv = gates.surface_variants
+    iban_forms = sv("NO9386011117947", "IBAN", "Kontoen er NO93 8601 1117 947, og")
+    report("iban_in_groups_of_four_is_the_same_value", iban_forms == ["NO93 8601 1117 947"], f"found={iban_forms}")
+    report("account_number_without_dots", sv("6532.80.62903", "BANK_ACCOUNT", "konto 65328062903.") == ["65328062903"],
+           f"found={sv('6532.80.62903', 'BANK_ACCOUNT', 'konto 65328062903.')}")
+    report("org_number_mva_spacing", sv("891920210 MVA", "ORG_NUMBER", "org.nr. 891 920 210 MVA, og") == ["891 920 210 MVA"]
+           and sv("891920210 MVA", "ORG_NUMBER", "org.nr. 891920210 mva") == ["891920210 mva"],
+           f"found={sv('891920210 MVA', 'ORG_NUMBER', 'org.nr. 891 920 210 MVA, og')}")
+    report("phone_with_and_without_country_code",
+           sv("+47 92716989", "PHONE", "ring 927 16 989.") == ["927 16 989"]
+           and sv("92716989", "PHONE", "ring +47 92716989 i dag") == ["+47 92716989"],
+           f"found={sv('+47 92716989', 'PHONE', 'ring 927 16 989.')} {sv('92716989', 'PHONE', 'ring +47 92716989 i dag')}")
+    report("date_in_another_format_is_the_same_date",
+           sv("31.03.2024", "DATE_TIME", "den 31. mars 2024 var") == ["31. mars 2024"]
+           and sv("8. juni 2024", "DATE_TIME", "den 08.06.2024.") == ["08.06.2024"]
+           and sv("31.03.2024", "DATE_TIME", "i 2024-03-31") == ["2024-03-31"],
+           f"found={sv('31.03.2024', 'DATE_TIME', 'den 31. mars 2024 var')}")
+    nots = [sv("NO9386011117947", "IBAN", "NO93 8601 1117 948"), sv("31.03.2024", "DATE_TIME", "den 30. mars 2024"),
+            sv("6532.80.62903", "BANK_ACCOUNT", "65328062903 1234 og 9 65328062903"),
+            sv("+47 92716989", "PHONE", "referanse 4792716989123"), sv("kvinne", "GENDER", "kvinnen"),
+            sv("12345678901", "NATIONAL_ID", "kode 112345678901")]
+    report("a_different_digit_or_date_is_not_the_value", all(not n for n in nots), f"found={nots}")
+    report("two_forms_are_ambiguous_and_present_value_wins",
+           gates.surface_variant("31.03.2024", "DATE_TIME", "31. mars 2024 og 2024-03-31") is None
+           and gates.surface_variant("31.03.2024", "DATE_TIME", "31.03.2024 og 31. mars 2024") is None, "")
+    planned = [gen.PlannedValue(type="DATE_TIME", tier="B", value_kind="value", value="31.03.2024", strategy=None,
+                                field_label="Dato", checksum_valid=None, difficulty=None, hint=None, party=None,
+                                topic=None, anchor=None),
+               gen.PlannedValue(type="IBAN", tier="A", value_kind="value", value="NO9386011117947", strategy=None,
+                                field_label="IBAN", checksum_valid=True, difficulty=None, hint=None, party=None,
+                                topic=None, anchor=None),
+               gen.PlannedValue(type="PERSON", tier="B", value_kind="value", value="Kari Hansen", strategy=None,
+                                field_label="Navn", checksum_valid=None, difficulty=None, hint=None, party=None,
+                                topic=None, anchor=None)]
+    forms = gen._surface_forms(planned, "Kari Hansen betalte 31. mars 2024 til NO93 8601 1117 947.")
+    report("record_takes_the_written_form",
+           forms == {"31.03.2024": "31. mars 2024", "NO9386011117947": "NO93 8601 1117 947"},
+           f"forms={forms}")
+    clash = [dataclasses.replace(planned[0], value="31. mars 2024"), planned[0]]
+    report("a_form_that_is_another_planned_value_is_left_alone",
+           gen._surface_forms(clash, "Den 31. mars 2024 og igjen.") == {}, "")
+
+    # -- 2. how a missing value is diagnosed ------------------------------------------------------------------
+    dm = gates.diagnose_missing
+    classes = [dm("NO9386011117947", "IBAN", "value", "Konto NO93 8601 1117 947")["class"],
+               dm("kvinne", "GENDER", "value", "Hun er 40 år.")["class"],
+               dm("sikta for grov vald mot ein ukjend person", "CRIMINAL", "clause",
+                  "Han er sikta for grov vald mot ei ukjend kvinne.")["class"],
+               dm("elektrikar", "EMPLOYMENT", "value", "Han arbeider som elektrikaren i bygda.")["class"],
+               dm("kari@x.no", "EMAIL", "value", "Ho har ingen e-post.")["class"]]
+    report("diagnosis_classes", classes == ["surface_variant", "gender", "reworded", "inflected", "absent"], f"classes={classes}")
+
+    # -- 3. repetition across sections -------------------------------------------------------------------------
+    sec_a = ("Personalia\n\nNavn: Kari Hansen\nFødselsnummer: 01019012345\n\n"
+             "Kari Hansen møtte opp på kontoret den første dagen og leverte alle nødvendige dokumenter til saksbehandleren.")
+    sec_b = ("Videre opplysninger\n\nNavn: Kari Hansen\nFødselsnummer: 01019012345\n\n"
+             "Saksbehandleren har senere innhentet en uttalelse fra arbeidsgiveren, og den ble mottatt uken etter møtet.")
+    sec_copy = ("Videre opplysninger\n\nKari Hansen møtte opp på kontoret den første dagen og leverte alle nødvendige "
+                "dokumenter til saksbehandleren. Saksbehandleren har deretter vurdert saken.")
+    share_fields, _ = gates.cross_section_repeat(sec_a, sec_b)
+    share_copy, phrases = gates.cross_section_repeat(sec_a, sec_copy)
+    report("repeated_form_fields_and_headings_are_not_prose_repetition",
+           share_fields == 0.0 and share_copy > 0.3 and phrases and "leverte alle nødvendige" in phrases[0],
+           f"fields={share_fields} copy={share_copy:.2f} phrases={phrases}")
+    joined = gates.repetition_share(sec_a + "\n\n" + sec_b)
+    report("fields_do_not_count_in_a_sectioned_documents_repetition",
+           gates.repetition_share(gates.prose_lines(sec_a + "\n\n" + sec_b)) <= joined
+           and gates.repetition_share(gates.prose_lines(sec_a + "\n\n" + sec_b)) <= 0.06, f"with_fields={joined:.3f}")
+    bd = gates.repetition_breakdown(["Kari møtte opp på kontoret den første dagen og leverte alle dokumentene til oss.",
+                                     "Kari møtte opp på kontoret den første dagen og leverte alle dokumentene til oss. "
+                                     "Så gikk hun igjen og kom ikke tilbake før uken etter, sa saksbehandleren senere."])
+    report("breakdown_counts_across_sections", bd.get("across_sections", 0) >= 5 and not bd.get("within_section"), f"{bd}")
+    report("a_plain_threshold_for_prose_is_unchanged", gen.GenerationConfig.repetition_threshold == 0.06
+           and gen.section_repeat_threshold(gen.GenerationConfig("seeded", 0.0, 1, 0.7, "reject")) > 0.06, "")
+
+    # -- 4. several missing values are inserted, the draft is kept ----------------------------------------------
+    draft = "Personalia\n\nKari Hansen er 40 år og bor i Oslo, og saken gjelder en søknad om bolig.\n\nMvh\nOla"
+    reply = "1. Kari Hansen er en kvinne.\n- Hun arbeider som elektrikar.\nDette er en linje uten verdi."
+    placed = gen.insert_sentences(draft, reply, ["kvinne", "elektrikar"])
+    report("several_sentences_are_inserted_and_the_draft_is_kept",
+           placed.endswith("Mvh\nOla") and "bolig. Kari Hansen er en kvinne. Hun arbeider som elektrikar." in placed
+           and "uten verdi" not in placed, f"placed={placed!r}"[:160])
+    report("a_reply_line_without_a_missing_value_adds_nothing",
+           gen.insert_sentences(draft, "Noe helt annet.", ["kvinne"]) == draft, "")
+    plan = gen.DocPlan(idx=3, genre="police_report", variant="prose_letter", form="nb", length_band=(3600, 4600),
+                       forced_types=["GENDER", "EMPLOYMENT"], profile="case_file", type_target=22, art9_cap=2)
+    import random
+    rec = None
+    bank = bench_clause_bank(clause_bank, partition)
+    for seed_ in range(40):
+        try:
+            rec = gen.sample_record(random.Random(seed_), 9100 + seed_, plan, "seeded", taxonomy_index, bank,
+                                    set(data.PUBLIC_FIGURES), negative_bank={}, dataset="benchmark")
+        except Exception:
+            rec = None
+        if rec is not None and any(pv.type == "GENDER" and pv.party in (None, "subject") for pv in rec.planned):
+            break
+    if rec is not None and any(pv.type == "GENDER" and pv.party in (None, "subject") for pv in rec.planned):
+        gender = next(pv for pv in rec.planned if pv.type == "GENDER" and pv.party in (None, "subject"))
+        two = [gender.value] + [pv.value for pv in rec.planned if pv.type == "PERSON"][:1]
+        prompt = gen.build_insert_prompt(rec, "Personalia\n\nEn tekst som er lang nok til å være et avsnitt i et dokument.", two)
+        visible = model_visible(prompt)
+        listed = [line.split("|", 1)[1] for line in _manifest(prompt).splitlines() if line.startswith("MISSING|")]
+        report("insert_prompt_lists_every_missing_value_once",
+               listed == two and all(f"«{v}»" in visible for v in two) and "2 nye setninger" in visible
+               and "beskrivelse av personen" in visible, f"missing={listed}")
+        lines, _cl, _ng, _mf, _mk = gen._item_blocks(rec, [gender], [], random.Random(1))
+        report("gender_line_asks_for_a_description_not_a_field",
+               "beskrivelse av personen" in lines[0] and "aldri som et eget felt" in lines[0], lines[0][:160])
+        homes = []
+        for plan_seed in range(12):
+            sp = sections_mod.build_plan(rec, random.Random(plan_seed))
+            where = {i: sec.index for sec in sp.sections for i in sec.items}
+            g_i = next(i for i, pv in enumerate(rec.planned) if pv.type == "GENDER" and pv.party in (None, "subject"))
+            p_i = next(i for i, pv in enumerate(rec.planned) if pv.type == "PERSON" and pv.party in (None, "subject"))
+            homes.append(where[g_i] == where[p_i])
+        report("gender_is_planned_where_the_person_is_named", all(homes), f"same_section={homes}")
+    else:
+        report("insert_prompt_lists_every_missing_value_once", False, "no record with a GENDER item sampled")
+        report("gender_line_asks_for_a_description_not_a_field", False, "no record with a GENDER item sampled")
+
+    # -- 5. none of it fires on the gold_v2 documents ---------------------------------------------------------
+    gold = []
+    for path in sorted(glob.glob(gold_v2_glob)):
+        gold += [json.loads(line).get("text_input", "") for line in open(path, encoding="utf-8") if line.strip()]
+    plain_hits = [t for t in gold if gates.repetition_share(t) > 0.06]
+    prose_hits = [t for t in gold if gates.repetition_share(gates.prose_lines(t)) > 0.06]
+    cross_hits = 0
+    for t in gold:
+        paragraphs = [p for p in re.split(r"\n\s*\n", t) if p.strip()]
+        for i in range(1, len(paragraphs)):
+            share, _ph = gates.cross_section_repeat("\n\n".join(paragraphs[:i]), paragraphs[i])
+            if share > gen.section_repeat_threshold(gen.GenerationConfig("seeded", 0.0, 1, 0.7, "reject")):
+                cross_hits += 1
+                break
+    # The document-level G12 is unchanged (same threshold); the prose-only measure can only fire where the
+    # plain one already does, so what is new is the cross-section check, which must fire on none.
+    report("yield_gates_fire_on_none_of_gold_v2", len(gold) >= 400 and cross_hits == 0
+           and all(t in plain_hits for t in prose_hits),
+           f"documents={len(gold)} cross_section={cross_hits} g12_plain={len(plain_hits)} g12_prose_only_measure="
+           f"{len(prose_hits)} (the same document in both: the existing gate's own hit, not a new one)")
+    return ok
+
+
 def bench_clause_bank(clause_bank: dict, partition: dict) -> dict:
     """The benchmark share of the clause bank without its negatives, as `sample_record` takes it."""
     bank = dataset_mod.select_clause_bank(clause_bank, partition, "benchmark")
@@ -5347,6 +5532,7 @@ def main() -> int:
     all_passed &= reading_pass_checks(taxonomy_index, clause_bank, partition)
     all_passed &= recall_and_consistency_checks(taxonomy_index, clause_bank, partition, args.gold_v2_glob)
     all_passed &= second_reading_checks(taxonomy_index, clause_bank, partition, args.gold_v2_glob)
+    all_passed &= yield_checks(taxonomy_index, clause_bank, partition, args.gold_v2_glob)
     all_passed &= resume_checks(out_dir)
 
     clause_literals = ([pv.value for pv in states[16].record.planned if pv.value_kind == "clause" and pv.value]

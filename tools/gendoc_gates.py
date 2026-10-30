@@ -1998,3 +1998,242 @@ def gate_internal_repetition(text: str, threshold: float,
     """
     share = repetition_share(text, exempt=exempt)
     return share <= threshold, round(share, 4)
+
+
+# -- G2: the same value in another surface form ------------------------------------------
+#
+# A value the model wrote with other spacing or another valid date format is the value, not a missing one.
+# The yield measurement of case files found it among the G2 misses: an IBAN written in groups of four, an account number
+# without its dots, an organisation number with `MVA` after a space, a phone number with or without `+47`,
+# `8. juni 2024` for `08.06.2024`. The span then takes the form that was written. This is only done where the
+# value is provably the same: identical digits (letters for an IBAN), or the identical calendar date.
+
+SURFACE_ID_TYPES = frozenset({"IBAN", "BANK_ACCOUNT", "ORG_NUMBER", "PHONE", "FAX_NUMBER", "NATIONAL_ID",
+                              "CREDIT_CARD", "TAX_ID"})
+SURFACE_DATE_TYPES = frozenset({"DATE_TIME", "DATE_OF_BIRTH"})
+_SURFACE_SEP = r"[ .\- ]"
+_COUNTRY_PREFIX_RE = re.compile(r"^\s*(?:\+|00)47")
+_MVA_RE = re.compile(r"\s*MVA\s*$", re.IGNORECASE)
+_DATE_NUMERIC_RE = re.compile(r"(?<![\d.])(\d{1,2})\.(\d{1,2})\.(\d{4})(?![\d]|\.\d)")
+_DATE_WORDS_RE = re.compile(rf"(?<![\d])(\d{{1,2}})\.?[  ]({_MONTHS})[  ](\d{{4}})(?!\d)", re.IGNORECASE)
+_DATE_ISO_RE = re.compile(r"(?<![\d-])(\d{4})-(\d{2})-(\d{2})(?![\d])")
+_MONTH_INDEX = {name: i + 1 for i, name in enumerate(_MONTHS.split("|"))}
+
+
+def _date_of(day: str, month: int, year: str):
+    import datetime
+    try:
+        return datetime.date(int(year), month, int(day))
+    except ValueError:
+        return None
+
+
+def date_matches(text: str) -> List[Tuple[int, int, object]]:
+    """Every plain calendar date in `text` as `(start, end, datetime.date)`: `31.03.2024`, `8. juni 2024`, `2024-03-31`."""
+    found = []
+    for m in _DATE_NUMERIC_RE.finditer(text):
+        d = _date_of(m.group(1), int(m.group(2)), m.group(3))
+        if d:
+            found.append((m.start(), m.end(), d))
+    for m in _DATE_WORDS_RE.finditer(text):
+        d = _date_of(m.group(1), _MONTH_INDEX[m.group(2).lower()], m.group(3))
+        if d:
+            found.append((m.start(), m.end(), d))
+    for m in _DATE_ISO_RE.finditer(text):
+        d = _date_of(m.group(3), int(m.group(2)), m.group(1))
+        if d:
+            found.append((m.start(), m.end(), d))
+    return sorted(found, key=lambda t: t[0])
+
+
+def plain_date(value: str):
+    """The calendar date a value is, when the whole value is one plain date; else None."""
+    matches = date_matches(value)
+    if len(matches) == 1 and matches[0][0] == 0 and matches[0][1] == len(value):
+        return matches[0][2]
+    return None
+
+
+def _identifier_pattern(value: str, etype: str) -> Optional[re.Pattern]:
+    v = value.strip()
+    prefix = suffix = ""
+    if etype in ("PHONE", "FAX_NUMBER"):
+        v = _COUNTRY_PREFIX_RE.sub("", v)
+        prefix = rf"(?:(?:\+|00)47{_SURFACE_SEP}?)?"
+    elif etype == "ORG_NUMBER":
+        v = _MVA_RE.sub("", v)
+        suffix = rf"(?:{_SURFACE_SEP}?(?i:MVA))?"
+    core = re.sub(r"[^0-9A-Za-z]", "", v)
+    if len(core) < 8:
+        return None
+    if etype in ("PHONE", "FAX_NUMBER") and not core.isdigit():
+        return None
+    body = f"{_SURFACE_SEP}?".join(re.escape(c) for c in core)
+    return re.compile(rf"(?<![\w+])(?<!\d{_SURFACE_SEP}){prefix}{body}{suffix}(?!\w)(?!{_SURFACE_SEP}\d)")
+
+
+def surface_variants(value: str, etype: str, text: str) -> List[str]:
+    """The distinct strings in `text` that write `value` in another surface form.
+
+    Args:
+        value: The planned string.
+        etype: Its type; only identifier and date types have surface forms.
+        text: The generated text.
+
+    Returns:
+        The strings (not including `value` itself) with identical digits or letters and only spaces, dots or
+        hyphens between them (an identifier), or the identical calendar date (a date); empty when `value` is
+        of another type.
+    """
+    if etype in SURFACE_ID_TYPES:
+        rx = _identifier_pattern(value, etype)
+        if rx is None:
+            return []
+        return list(dict.fromkeys(m.group(0) for m in rx.finditer(text) if m.group(0) != value))
+    if etype in SURFACE_DATE_TYPES:
+        want = plain_date(value)
+        if want is None:
+            return []
+        return list(dict.fromkeys(text[a:b] for a, b, d in date_matches(text) if d == want and text[a:b] != value))
+    return []
+
+
+def surface_variant(value: str, etype: str, text: str) -> Optional[str]:
+    """The one other form `value` is written in, or None when it is written in none or in several (ambiguous)."""
+    if value in text:
+        return None
+    forms = surface_variants(value, etype, text)
+    return forms[0] if len(forms) == 1 else None
+
+
+_STOP_WORDS = set("under over etter flere fleire siste årene tidligere tidlegare mellom gjennom andre ikke ikkje".split())
+
+
+def _word_stems(sentence: str) -> Set[str]:
+    return {w[:5] for w in re.findall(r"[a-zæøå]+", sentence.lower()) if len(w) >= 5 and w not in _STOP_WORDS}
+
+
+def diagnose_missing(value: str, etype: str, kind: str, text: str) -> dict:
+    """Say how a planned string that is not verbatim in `text` was handled by the model (yield diagnosis).
+
+    Returns:
+        `{"value", "type", "class", "found"}`, where class is `surface_variant` (same identifier or date in
+        another form; `found` is that form), `reworded` (a clause whose words appear in another wording; `found`
+        is the nearest sentence), `inflected` (the stem is there), `gender` (a GENDER value, whichever way) or
+        `absent`.
+    """
+    out = {"value": value, "type": etype, "class": "absent", "found": None}
+    if etype == "GENDER":
+        out["class"] = "gender"
+        return out
+    forms = surface_variants(value, etype, text)
+    if forms:
+        out.update({"class": "surface_variant", "found": forms[0]})
+        return out
+    if kind == "clause" or len(value.split()) >= 4:
+        mine = _word_stems(value)
+        best, best_sentence = 0.0, None
+        for a, b in sentence_spans(text):
+            sentence = text[a:b]
+            share = len(mine & _word_stems(sentence)) / len(mine) if mine else 0.0
+            if share > best:
+                best, best_sentence = share, sentence
+        if best >= 0.6:
+            out.update({"class": "reworded", "found": (best_sentence or "")[:160]})
+        return out
+    stem = value[:max(4, len(value) - 2)].lower()
+    if len(stem) >= 4 and stem in text.lower():
+        out["class"] = "inflected"
+    return out
+
+
+# -- G12 across sections ---------------------------------------------------------------------
+
+def prose_lines(text: str) -> str:
+    """The text without its field lines, table rows and standalone headings.
+
+    A form field (`Fødselsnummer: ...`), a table row and a section heading legitimately repeat from one section
+    to the next, so a repetition measure over sectioned prose leaves them out.
+    """
+    keep = []
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            keep.append(line)
+            continue
+        if is_table_line(line) or is_field_line(line):
+            continue
+        if len(stripped.split()) <= 6 and not re.search(r"[.!?:;,]$", stripped):
+            continue
+        keep.append(line)
+    return "\n".join(keep)
+
+
+def _windows(text: str, n: int) -> List[Tuple[Tuple[str, ...], int, int]]:
+    tokens = [(m.start(), m.end(), m.group()) for m in re.finditer(r"\S+", text)]
+    return [(tuple(t[2] for t in tokens[i:i + n]), tokens[i][0], tokens[i + n - 1][1])
+            for i in range(len(tokens) - n + 1)]
+
+
+def cross_section_repeat(earlier: str, section: str, n: int = 8, exempt: Sequence[str] = ()) -> Tuple[float, List[str]]:
+    """Share of a section's word n-gram windows that already stand in the earlier sections' prose.
+
+    Args:
+        earlier: The accepted text of the earlier sections.
+        section: The new section.
+        n: Window width (the document-level G12 uses 8).
+        exempt: Planted literals; a window that overlaps one is not counted (as in `repetition_share`).
+
+    Returns:
+        `(share, phrases)`: the share of the section's windows that repeat the earlier prose, and up to three
+        of the repeated stretches (for the next attempt's prompt).
+    """
+    before = {w for w, _a, _b in _windows(prose_lines(earlier), n)}
+    mine_text = prose_lines(section)
+    windows = _windows(mine_text, n)
+    if not windows or not before:
+        return 0.0, []
+    covered = []
+    for literal in {e for e in exempt if e}:
+        covered += _covered_intervals(mine_text, [literal])[:EXEMPT_OCCURRENCES]
+    repeated, hits = 0, []
+    for w, a, b in windows:
+        if w in before and not any(lo < b and a < hi for lo, hi in covered):
+            repeated += 1
+            hits.append((a, b))
+    merged: List[List[int]] = []
+    for a, b in hits:
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    phrases = [mine_text[a:b] for a, b in merged[:3]]
+    return repeated / len(windows), phrases
+
+
+def repetition_breakdown(texts: Sequence[str], n: int = 8) -> dict:
+    """Where the duplicated word n-gram windows of a sectioned document sit (yield diagnosis).
+
+    Each window that occurs again after its first occurrence counts once per later occurrence, under the
+    place of the first one: `within_section` (same section), `across_sections` (an earlier section), and, for
+    either, `field_or_heading` when the repeat lies on a field line, table row or heading.
+    """
+    first: Dict[Tuple[str, ...], int] = {}
+    counts = collections.Counter()
+    total = 0
+    for k, text in enumerate(texts):
+        offset = 0
+        for line in text.split("\n"):
+            structural = (is_table_line(line) or is_field_line(line)
+                          or (0 < len(line.split()) <= 6 and not re.search(r"[.!?:;,]$", line.strip())))
+            for w, _a, _b in _windows(line, n) if len(line.split()) >= n else []:
+                total += 1
+                if w in first:
+                    where = "within_section" if first[w] == k else "across_sections"
+                    counts[where] += 1
+                    if structural:
+                        counts["field_or_heading"] += 1
+                else:
+                    first[w] = k
+            offset += len(line) + 1
+    return {"windows": total, **counts}

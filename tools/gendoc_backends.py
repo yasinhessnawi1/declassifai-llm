@@ -579,9 +579,8 @@ class MockBackend(GenerationBackend):
         manifest = prompt.split(MANIFEST_SENTINEL, 1)[1]
         missing = [line.split("|", 1)[1] for line in manifest.splitlines() if line.startswith("MISSING|")]
         roles = {line.split("|")[1]: line.split("|")[2] for line in manifest.splitlines() if line.startswith("ROLE|")}
-        value = missing[0]
-        return f"Dette gjelder også {value} {roles[value]}." if value in roles \
-            else f"Det er også registrert at dette gjelder {value}."
+        return "\n".join(f"Dette gjelder også {value} {roles[value]}." if value in roles
+                         else f"Det er også registrert at dette gjelder {value}." for value in missing)
 
     def _parse_manifest(self, prompt: str):
         """Read the manifest: `(values, seeded clauses, marked types, negatives, seed, form, roles)`.
