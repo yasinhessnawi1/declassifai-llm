@@ -6,6 +6,8 @@ This is the single authoritative annotation specification for the PII/sensitive-
 
 **Rulings of 2026-10-27.** The owner ruled nine points after a reading pass over generated documents, and they are written into the rules below. NATIONALITY is the nationality alone, never `statsborger` or `statsborgerskap` (NATIONALITY). BEHAVIORAL_PATTERN drops a leading `har` and a bare pronoun subject like every other type, and keeps only a named or noun actor (B1, B18). Where a rule and its own example disagreed the rule won and the example was corrected (ETHNICITY, IMMIGRATION_STATUS, AGE_INFO, ACADEMIC_RECORD, BEHAVIORAL_PATTERN). A bare kin noun is FAMILY_RELATION (B39). A vague psychological finding about a person is HEALTH (B40). A placeholder value under a case-number label is still CASE_NUMBER (B41). A URL is labelled only when tied to a named person (B42). An organisation number written with `MVA` is TAX_ID (B43). An illegal strike is TRADE_UNION, not CRIMINAL (B44). The rulings were applied to `data/gold_v2/` and `data/gold2_v2/` through the correction and addition layers and logged post-edits (`data/v2_corrections.jsonl`, `data/v2_additions/zz_rulings_2026-10-27.tsv`, `data/gold_v2/post_edits_2026-10-27.jsonl`, `data/gold2_v2/post_edits_2026-10-27.jsonl`) and, with the same mechanism, to `data/slice_v2/` and `data/slice2_v2/` (`data/v2_additions/zz_rulings_slice_2026-10-27.tsv`, `data/slice_v2/post_edits_2026-10-27.jsonl`, `data/slice2_v2/post_edits_2026-10-27.jsonl`).
 
+**Ruling of 2026-10-30.** The field label in front of a value is now its own non-PII type, FIELD_LABEL (B45). It adds spans and leaves every value span unchanged. It was applied to `data/gold_v2/` and `data/slice_v2/` through `data/v2_additions/zzz_field_label_2026-10-30.tsv` and the mirror logs `post_edits_2026-10-30.jsonl`, and to `data/gold2_v2/` and `data/slice2_v2/` by in-place logged post-edits (`tools/field_labels.py --in-place --log`). The 59-type headline excludes it.
+
 All counts in this document were computed directly against `/home/coder/llm_finetune/data/combined_data.jsonl` and the evidence files under `scratchpad/evidence/`, except where a figure has been corrected below against the owner's own verification pass.
 
 ---
@@ -444,6 +446,43 @@ included, even under an `Organisasjonsnummer` label. The same nine digits withou
 fagforeininga` are union activity. In Norway an unlawful strike is a breach of labour law
 decided by Arbeidsretten, not a criminal offence, so B34's "an act the text itself calls
 illegal" does not reach it. The whole clause is TRADE_UNION.
+
+**B45 — The field label that announces a value is FIELD_LABEL, a non-PII type** (decided
+2026-10-30). In `Fødselsnummer: 120378-12345` the value is NATIONAL_ID and the word in front of it
+is a field label. The label is marked on its own, as `FIELD_LABEL`, so a model learns to tell the
+two apart. FIELD_LABEL is **not one of the 59 types** and is **not personal data**: a product
+never redacts it. It is a learned context signal, like the context words of a rule-based
+detector, and it is kept out of the 59-type headline score and reported as its own row.
+- **The span is the label text without the colon**, in the case the document uses it:
+  `Fødselsnummer`, `E-post`, `Tlf.`, `Saksnummer`, `Org.nr.`, `Navn på varsler`, `Deres ref`.
+  A bracket, bullet or quote in front of the label is not part of it: `(fødselsnummer: ...)` gives
+  `fødselsnummer`.
+- **Marked when the label names the field of a value** that stands after its colon, on the same
+  line or on the line directly below, and that value is a labelled span: `Telefon: 97512483`,
+  `Postnummer: 5020`, `Mottatt: 17.10.2024 14:35`, `Vår ref: 2024-10-27-0042`.
+- **Also marked when the value is masked, empty or malformed**, for an identifier or contact
+  label: `Fødselsnummer: [sladdet]`, `Fødselsnummer: 4114 5323`, `Deres ref: -`, `Deres ref:
+  (None provided)`. The value keeps whatever PII type this document would give it (B41: a
+  placeholder under a case-number label is CASE_NUMBER); the label is marked either way.
+- **Not marked:** a word that introduces a statement or a list rather than a value
+  (`Oppsummering:`, `Konklusjon:`, `Vi har observert:`, `Mattilsynet vurderer det slik:`,
+  `Inspeksjonen omfattet:`); a label whose value is a deliberately untagged identifier
+  (`Referanse:`, `journalnummer:`, B20); a table header (out of scope for now); the same word in
+  running prose without a colon (`hans adresse er ukjent`).
+- **The value span is unchanged**: it is the value only, never its label (the existing rule).
+  FIELD_LABEL only adds spans.
+- **One generic type, not one per PII type.** The value next to the label carries the PII type.
+- **Nesting.** A label inside a longer label is not a second tag: `ref` inside `Deres ref` is
+  part of the longer label. The label strings of one document are distinct strings, like every
+  other type; a string is marked wherever it stands in front of a colon or a line break.
+- Marked by `tools/field_labels.py` from a closed list of field words (the identifier label table
+  and the labels that stand before a labelled value in gold, the slices and the teacher corpus),
+  then read by hand. The list is the tool's `IDENT` and `FIELD` tables.
+
+Examples: `Navn: Lars Kristian Olsen` → FIELD_LABEL `Navn`, PERSON `Lars Kristian Olsen`.
+`Org.nr.: 987654321` → FIELD_LABEL `Org.nr.`, ORG_NUMBER `987654321`. `Fødselsnummer: 120378XXXXX` →
+FIELD_LABEL `Fødselsnummer`, NATIONAL_ID `120378XXXXX`. `Deres ref: -` → FIELD_LABEL `Deres ref`, no
+value span. `Hun oppga sin adresse` → nothing (no colon, no value).
 
 **B31 — A same-sex relationship is SEXUAL_ORIENTATION when the text states it** (narrowed
 2026-10-10 by the owner). GDPR Art. 9 covers "sex life *or* sexual orientation", so a pairing the

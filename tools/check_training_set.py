@@ -92,10 +92,11 @@ def main() -> int:
 
     # 3 + 4. scopes and labels -----------------------------------------------------------
     taxonomy = set(b.v2_types())
+    non_pii = set(b.NON_PII_TYPES)  # FIELD_LABEL: allowed in a scope, not part of the 59-type taxonomy
     bad_scope = bad_keys = bad_span = 0
     for r in train + val + test:
         scope = set(r["types"])
-        if not scope <= taxonomy:
+        if not scope <= taxonomy | non_pii:
             bad_scope += 1
         if not set(r["output"]) <= scope:
             bad_keys += 1
@@ -117,7 +118,7 @@ def main() -> int:
         leaked = sum(1 for r in teacher_ex if set(r["output"]) & out_types)
         check("no label of a scoped-out type in any teacher example", leaked == 0, f"{leaked} examples")
         check("scope = trusted + override, scoped-out = the rest of the taxonomy",
-              set(ts["example_scope"]) == set(manifest["trust"]["trusted"]) | set(ts["corpus_override"])
+              set(ts["example_scope"]) - non_pii == set(manifest["trust"]["trusted"]) | set(ts["corpus_override"])
               and set(manifest["trust"]["trusted"]) | set(manifest["trust"]["scoped_out"]) == taxonomy)
         nonteacher_scoped_out = sum(1 for r in train + val if r["label_source"] != "teacher"
                                     for t in r["output"] if t in out_types)
@@ -136,11 +137,14 @@ def main() -> int:
         sample = rng.sample(train, min(args.chat_sample, len(train)))
         bad = 0
         for r in sample:
-            msgs = build_chat_messages(r["text_input"], r["output"], cfg, r["types"])
+            # The chat (LLM) prompt carries the 59 PII types only; FIELD_LABEL is a tagger type.
+            types = [t for t in r["types"] if t not in non_pii]
+            output = {k: v for k, v in r["output"].items() if k not in non_pii}
+            msgs = build_chat_messages(r["text_input"], output, cfg, types)
             listed = set(re.findall(r"^- ([A-Z_]+):", msgs[1]["content"], flags=re.M))
             target = json.loads(msgs[2]["content"])
-            if (listed and listed != set(r["types"])) or not set(target) <= set(r["types"]) \
-                    or {k: v for k, v in r["output"].items()} != target:
+            if (listed and listed != set(types)) or not set(target) <= set(types) \
+                    or output != target:
                 bad += 1
         check(f"chat prompt names exactly the scope and the target equals the labels ({len(sample)} sampled)",
               bad == 0, f"{bad} bad")

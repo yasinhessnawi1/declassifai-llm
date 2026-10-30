@@ -68,9 +68,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from clean_corpus import RELIABLE_TYPES, clean  # noqa: E402
 from qa_teacher_labels import rates  # noqa: E402
-from v2_schema import CORPUS_ANNOTATED, CORPUS_TRUSTED, v2_types  # noqa: E402
+from v2_schema import CORPUS_ANNOTATED, CORPUS_TRUSTED, NON_PII_TYPES, v2_types  # noqa: E402
+import field_labels  # noqa: E402
 
 V2_TYPES = set(v2_types())
+# What an annotated file may carry: the 59 PII types and the non-PII ones (FIELD_LABEL, B45).
+ANNOTATED_TYPES = V2_TYPES | set(NON_PII_TYPES)
 
 # A type is trusted on the teacher's labels when it occurs at least this often per
 # document and its rate is within this band of the length-matched slice.
@@ -143,7 +146,8 @@ def paths_git(files: Sequence[str]) -> dict:
 
 # -- readers ------------------------------------------------------------------------
 
-def load_annotated(patterns: List[str], label_source: str = "annotated") -> List[dict]:
+def load_annotated(patterns: List[str], label_source: str = "annotated",
+                   keep_non_pii: bool = True) -> List[dict]:
     """Read v2 annotation files (gold, slice or generated).
 
     A type outside the v2 taxonomy is a hard error: it means a file was written
@@ -152,6 +156,8 @@ def load_annotated(patterns: List[str], label_source: str = "annotated") -> List
     Args:
         patterns: Glob patterns for JSONL files of `{id, text_input, output[, types]}`.
         label_source: Tag stored on each record (`slice`, `synthetic`, `gold`).
+        keep_non_pii: Keep the non-PII types (FIELD_LABEL) of the files; False drops them, which
+            rebuilds a set as it was before FIELD_LABEL existed.
 
     Returns:
         Records carrying their annotation scope: the record's own `types` if present,
@@ -164,12 +170,13 @@ def load_annotated(patterns: List[str], label_source: str = "annotated") -> List
             if not line:
                 continue
             record = json.loads(line)
-            output = {k: v for k, v in (record.get("output") or {}).items() if v}
-            unknown = set(output) - V2_TYPES
+            output = {k: v for k, v in (record.get("output") or {}).items()
+                      if v and (keep_non_pii or k not in NON_PII_TYPES)}
+            unknown = set(output) - ANNOTATED_TYPES
             if unknown:
                 raise SystemExit(f"FATAL: {path} {record.get('id')}: types not in the v2 "
                                  f"taxonomy: {sorted(unknown)}")
-            scope = record.get("types") or sorted(V2_TYPES)
+            scope = record.get("types") or sorted(ANNOTATED_TYPES if keep_non_pii else V2_TYPES)
             records.append({
                 "text_input": record["text_input"],
                 "output": output,
@@ -505,6 +512,12 @@ def main() -> None:
     parser.add_argument("--scope-out", default="",
                         help="with --teacher: comma list of v2 types to scope out of every teacher example "
                              "even though the trust rule passes them (recorded in the manifest)")
+    parser.add_argument("--field-labels", action="store_true",
+                        help="build with FIELD_LABEL (B45): keep it in the annotated files and add it to every "
+                             "teacher example with tools/field_labels.py (value need not be labelled, since "
+                             "the teacher labels only some types) and to the example scope. Without the flag "
+                             "FIELD_LABEL is dropped from the annotated files and the set is the one built "
+                             "before the type existed")
     parser.add_argument("--corpus", default="data/combined_data.jsonl")
     parser.add_argument("--out-dir", default="data/processed")
     parser.add_argument(
@@ -527,9 +540,9 @@ def main() -> None:
                       "args": {k: v for k, v in vars(args).items()}}
 
     # -- sources and the held-out sets -------------------------------------------------
-    gold = load_annotated(args.gold, "gold")
-    sliced = load_annotated(args.slice, "slice")
-    synthetic = load_annotated(args.synthetic, "synthetic") if args.synthetic else []
+    gold = load_annotated(args.gold, "gold", args.field_labels)
+    sliced = load_annotated(args.slice, "slice", args.field_labels)
+    synthetic = load_annotated(args.synthetic, "synthetic", args.field_labels) if args.synthetic else []
     bench_texts, bench_files = load_texts(args.benchmark)
     bench_texts = list(dict.fromkeys(bench_texts))  # the labelled files repeat the accepted ones
     gold_digests = {digest(r["text_input"]) for r in gold}
@@ -583,6 +596,7 @@ def main() -> None:
             old_by = {digest(r["text_input"]): r["output"] for r in cleaned}
             sources["corpus_old"] = source_record([args.corpus], len(old_by))
         drop = collections.Counter()
+        fl_stats: collections.Counter = collections.Counter()
         for rec in teacher:
             dg = rec["digest"]
             if dg in held_digests:
@@ -596,18 +610,28 @@ def main() -> None:
                 spans = old_by.get(dg, {}).get(t)
                 if spans:
                     output[t] = list(spans)
-            large.append({"text_input": rec["text_input"], "output": output, "types": scope,
+            ex_scope = scope
+            if args.field_labels:
+                labels = field_labels.add_field_labels(rec["text_input"], output, any_value=True)
+                if labels:
+                    output = {**output, field_labels.LABEL_TYPE: labels}
+                    fl_stats["documents_with_labels"] += 1; fl_stats["labels"] += len(labels)
+                ex_scope = sorted(set(scope) | set(NON_PII_TYPES))
+            large.append({"text_input": rec["text_input"], "output": output, "types": ex_scope,
                           "source": "corpus", "label_source": "teacher"})
         if drop:
             print(f"  teacher documents removed before splitting: {dict(drop)}")
         manifest["teacher_scope"] = {
             "trusted": trust["trusted"], "scoped_out": trust["scoped_out"],
             "corpus_override": sorted(override),
-            "example_scope": scope,
+            "example_scope": scope + (sorted(NON_PII_TYPES) if args.field_labels else []),
             "removed_spans_of_scoped_out_types": sum(
                 len(v) for r in teacher for t, v in r["output"].items() if t not in scope),
         }
         manifest["teacher_removed_before_split"] = dict(drop)
+        if args.field_labels:
+            manifest["teacher_field_labels"] = dict(fl_stats) | {"mode": "any value (teacher)"}
+            print(f"  FIELD_LABEL added to teacher examples: {dict(fl_stats)}")
         if scope_out:
             print(f"  scoped out explicitly: {', '.join(sorted(scope_out))}")
         print(f"  trusted types ({len(trust['trusted'])}): {', '.join(trust['trusted'])}")

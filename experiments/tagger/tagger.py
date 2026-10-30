@@ -7,7 +7,8 @@ Why this shape:
 * Corpus examples are annotated for only 8 types. Their loss is masked to those types, so
   an un-annotated type is never taught as absent (the same rule as the LLM prompt scope).
 * Labels are distinct span strings, not offsets. Every occurrence of a labelled string in
-  the document is marked; predictions are turned back into distinct strings, which is
+  the document is marked (a FIELD_LABEL string only where a colon or line break follows it,
+  and not inside a longer label); predictions are turned back into distinct strings, which is
   what tools/score_predictions.py compares.
 * Documents run to ~1,500 tokens; they are cut into overlapping windows and the window
   predictions are merged at the character level.
@@ -36,9 +37,10 @@ from transformers import AutoModel, AutoTokenizer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
-from v2_schema import v2_types  # noqa: E402
+from v2_schema import all_types  # noqa: E402
+from field_labels import LABEL_TYPE, project_labels  # noqa: E402
 
-TYPES = v2_types()
+TYPES = all_types()  # the 59 PII types, then FIELD_LABEL (a non-PII type, B45)
 T2I = {t: i for i, t in enumerate(TYPES)}
 O, B, I = 0, 1, 2
 
@@ -55,6 +57,9 @@ def char_tags(text: str, output: Dict[str, List[str]]) -> List[List[Tuple[int, i
     spans: List[List[Tuple[int, int]]] = [[] for _ in TYPES]
     for t, strings in output.items():
         if t not in T2I:
+            continue
+        if t == LABEL_TYPE:
+            spans[T2I[t]].extend(project_labels(text, strings))
             continue
         for s in strings:
             if not s:
@@ -315,8 +320,12 @@ def cpu_budget():
 
 
 def predict(args):
+    global TYPES, T2I
     meta = json.load(open(os.path.join(args.ckpt, "tagger.json")))
-    assert meta["types"] == TYPES, "type list changed since training"
+    if meta["types"] != TYPES:
+        # A checkpoint trained before FIELD_LABEL has the 59 PII heads only.
+        assert meta["types"] == TYPES[:len(meta["types"])], "type list changed since training"
+        TYPES = meta["types"]; T2I = {t: i for i, t in enumerate(TYPES)}
     torch.set_num_threads(cpu_budget())
     tok = AutoTokenizer.from_pretrained(args.ckpt, trust_remote_code=True)
     model = Tagger(meta["base"])

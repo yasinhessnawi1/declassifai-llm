@@ -50,10 +50,21 @@ CORPUS_ANNOTATED = {
 }
 
 
+# Types that sit outside the 59-type inventory. FIELD_LABEL marks the label that announces a
+# value (`Fødselsnummer` in `Fødselsnummer: 120378-12345`); it is not personal data, is never
+# redacted, and is excluded from the 59-type headline score (docs/ANNOTATION_SPEC.md, B45).
+NON_PII_TYPES: List[str] = ["FIELD_LABEL"]
+
+
 def v2_types(path: str = TAXONOMY_PATH) -> List[str]:
-    """Return the v2 type names in taxonomy order."""
+    """Return the 59 PII type names in taxonomy order (without the non-PII types)."""
     with open(path, encoding="utf-8") as fh:
         return [t["name"] for t in json.load(fh)["types"]]
+
+
+def all_types(path: str = TAXONOMY_PATH) -> List[str]:
+    """The PII types followed by the non-PII types: what annotated files and taggers carry."""
+    return v2_types(path) + NON_PII_TYPES
 
 
 def legacy_to_v2(output: Dict[str, List[str]], text: str,

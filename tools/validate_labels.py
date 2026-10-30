@@ -37,6 +37,10 @@ ALL_TYPES = [
     "SEXUAL_ORIENTATION", "RELIGIOUS_BELIEF",
 ]
 
+# Non-PII types that annotated v2 files carry next to the 59 taxonomy types (B45). They are
+# added to the allowed list whenever the types come from a taxonomy file.
+NON_PII_TYPES = ["FIELD_LABEL"]
+
 # Violation codes, ordered roughly by severity.
 NOT_A_SUBSTRING = "not_a_substring"
 UNKNOWN_TYPE = "unknown_type"
@@ -167,7 +171,10 @@ def validate_record(record: dict, types: List[str]) -> List[dict]:
                     {"code": code, "type": etype, "span": span, "fix": fixed}
                 )
 
-        problems.extend(_redundant_nested(text, etype, seen))
+        if etype not in NON_PII_TYPES:
+            # A field label is projected by position (it must be followed by a colon), so a
+            # short label inside a longer one (`ref` inside `Deres ref`) is not a double tag.
+            problems.extend(_redundant_nested(text, etype, seen))
     return problems
 
 
@@ -406,7 +413,7 @@ def main() -> int:
 
     if args.taxonomy:
         with open(args.taxonomy, encoding="utf-8") as fh:
-            types = [t["name"] for t in json.load(fh)["types"]]
+            types = [t["name"] for t in json.load(fh)["types"]] + NON_PII_TYPES
     else:
         types = ALL_TYPES if args.all_types else load_types(args.config)
     report = scan(args.path, types)

@@ -31,6 +31,7 @@ import re
 from typing import Dict, List, Optional, Tuple
 
 TAXONOMY = "data/synthetic/taxonomy.json"
+NON_PII_TYPES = {"FIELD_LABEL"}
 SOURCES = [
     ("data/gold/batch_*_gold.jsonl", "data/gold_v2"),
     ("data/slice/batch_x*_annotator1.jsonl", "data/slice_v2"),
@@ -387,6 +388,7 @@ def main() -> int:
     args = ap.parse_args()
 
     v2_types = {t["name"] for t in json.load(open(TAXONOMY, encoding="utf-8"))["types"]}
+    v2_types |= NON_PII_TYPES  # additions may carry FIELD_LABEL (B45); it is not in the 59-type taxonomy
     targets = set(RENAME.values())
     for fn in SPLIT.values():
         pass
