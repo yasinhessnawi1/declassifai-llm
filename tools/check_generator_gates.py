@@ -1151,6 +1151,7 @@ SECTION_CASES: Dict[int, Tuple[str, int]] = {
     12: ("audit_elaboration", 1),
     13: ("missing_value_all", 2),
     14: ("date_other_format", 1),
+    15: ("phone_under_fnr_label", 1),
 }
 _SECTION_GENRES = ["police_report", "nav_decision", "gp_referral", "dismissal_letter", "udi_decision",
                    "school_incident", "barnevern_concern", "mattilsynet_inspection"]
@@ -1164,7 +1165,8 @@ def build_section_plans() -> List[gen.DocPlan]:
         plans.append(gen.DocPlan(
             idx=idx, genre=_SECTION_GENRES[idx % len(_SECTION_GENRES)], variant="prose_letter",
             form="nn" if name.endswith("_nn") else "nb",
-            length_band=(3600, 4600) if case_file else (2800, 4000), forced_types=[],
+            length_band=(3600, 4600) if case_file else (2800, 4000),
+            forced_types=["PHONE"] if name == "phone_under_fnr_label" else [],
             profile="case_file" if case_file else "dense", type_target=22 if case_file else 16,
             art9_cap=2, n_negatives=2))
     return plans
@@ -1194,6 +1196,8 @@ class SectionInjectingMock(MockBackend):
             wants = {"missing_value_repair": 1, "missing_value_section3": 4, "missing_value_all": 4}.get(name, 0)
             if name == "date_other_format" and not any(gates.plain_date(v) for v in _values(prompt)):
                 continue
+            if name == "phone_under_fnr_label" and not any(re.fullmatch(r"(?:\+47 )?\d{4} \d{4}", v) for v in _values(prompt)):
+                continue
             if (name.startswith("clean") or attempt != 1 or idx in self.fired or k < min(target, n - 1)
                     or len(droppable) < wants):
                 continue
@@ -1210,6 +1214,9 @@ class SectionInjectingMock(MockBackend):
             return _drop(text, prompt, 3), True
         if name == "missing_value_all":
             return _drop(text, prompt, 99), True
+        if name == "phone_under_fnr_label":
+            phone = next(v for v in _values(prompt) if re.fullmatch(r"(?:\+47 )?\d{4} \d{4}", v))
+            return text.replace(phone, "\nFødselsnummer: " + phone + "\n", 1), True
         if name == "date_other_format":
             date_value = next(v for v in _values(prompt) if gates.plain_date(v))
             d = gates.plain_date(date_value)
@@ -1288,6 +1295,10 @@ def section_cases(taxonomy_index, clause_bank, partition, out_dir: str) -> Tuple
             passed = (base and k is not None and section_fails and section_fails[0]["stage"] == "G2_verbatim"
                       and section_fails[0]["section"] == k and plan.sections[k].repairs_total == 0
                       and only_k_again and not joined_fails)
+        elif name == "phone_under_fnr_label":
+            fixed = [e for e in st.gate_log if e.get("stage") == "id_label_corrected"]
+            passed = (base and k is not None and not section_fails and not joined_fails and all_once and bool(fixed)
+                      and "Fødselsnummer: " + fixed[0]["detail"][0]["value"] not in text)
         elif name == "date_other_format":
             written = [f["written"] for e in st.gate_log if e.get("stage") == "surface_forms" for f in e["detail"]]
             labelled = st.result["output"].get("DATE_TIME", []) if accepted else []
@@ -3968,6 +3979,16 @@ def yield_checks(taxonomy_index, clause_bank: dict, partition: dict, gold_v2_glo
     else:
         report("insert_prompt_lists_every_missing_value_once", False, "no record with a GENDER item sampled")
         report("gender_line_asks_for_a_description_not_a_field", False, "no record with a GENDER item sampled")
+
+    # -- 4b. a planned number under the label Fødselsnummer gets its own label -------------------------------------
+    ids = [("PHONE", "+47 4114 5323"), ("ORG_NUMBER", "829941279 MVA"), ("NATIONAL_ID", "08104036903")]
+    label = lambda t: genres_mod.field_label(t, "nb")  # noqa: E731
+    fixed, edits = review.relabel_misplaced_id_labels("Navn: Kari\nFødselsnummer: 4114 5323\nKari, fødselsnummer 829941279, bor", ids, label)
+    kept, no_edits = review.relabel_misplaced_id_labels("Fødselsnummer: 223771\nFødselsnummer: 08104036903", ids, label)
+    report("planned_number_under_the_fnr_label_is_relabelled_not_lost",
+           "Telefon: 4114 5323" in fixed and "829941279," in fixed and "ødselsnummer" not in fixed and len(edits) == 2
+           and not no_edits and kept.startswith("Fødselsnummer: 223771")
+           and bool(review.field_value_defects(kept)) and not review.field_value_defects(fixed), f"{fixed!r}"[:150])
 
     # -- 5. none of it fires on the gold_v2 documents ---------------------------------------------------------
     gold = []

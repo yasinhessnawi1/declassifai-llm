@@ -714,6 +714,50 @@ _PLACEHOLDER_VALUE_RES = [
 ]
 
 
+_ID_LABEL_CAPTURE_RE = re.compile(
+    r"(?P<label>fødselsnummer|fødselsnr\.?|personnummer|fnr\.?|d-nummer)(?P<sep>[ \t]*(?:[:|=][ \t*|]*|[ \t]+)\**[ \t]*)"
+    r"(?P<value>[\d][\d .\-/]{0,17})", re.IGNORECASE)
+
+
+def relabel_misplaced_id_labels(text: str, values: Sequence[Tuple[str, str]], label_for) -> Tuple[str, List[dict]]:
+    """Give a planned number that stands under the label `Fødselsnummer` the label of what it is.
+
+    The model sometimes writes `Fødselsnummer: 4114 5323` with a planned telephone number (or an organisation or
+    account number) after the label, which reads as a truncated fødselsnummer. When the digits after the label are
+    exactly those of a planned value of another type, the label word is replaced by that type's own label; the
+    value is not touched, so nothing planned is lost. A number that matches no planned value is left for the
+    record-defect gate.
+
+    Args:
+        text: A section or document.
+        values: `(type, planned string)` pairs that may stand there.
+        label_for: Callable from a type name to its field label.
+
+    Returns:
+        `(text, [{old, new, value}])`.
+    """
+    digits_of = {}
+    for etype, value in values:
+        digits = re.sub(r"\D", "", value or "")
+        if etype != "NATIONAL_ID" and len(digits) >= 6 and digits not in digits_of:
+            digits_of[digits] = etype
+            if etype in ("PHONE", "FAX_NUMBER") and digits.startswith("47") and len(digits) == 10:
+                digits_of.setdefault(digits[2:], etype)
+    edits = []
+
+    def replace(m: "re.Match") -> str:
+        digits = re.sub(r"\D", "", m.group("value").rstrip(" .-/"))
+        etype = digits_of.get(digits)
+        if len(digits) == 11 or etype is None:
+            return m.group(0)
+        new = label_for(etype)
+        new = new[:1].upper() + new[1:] if m.group("label")[:1].isupper() else new[:1].lower() + new[1:]
+        edits.append({"old": m.group("label"), "new": new, "value": m.group("value").strip()})
+        return new + m.group("sep") + m.group("value")
+
+    return _ID_LABEL_CAPTURE_RE.sub(replace, text), edits
+
+
 def field_value_defects(text: str) -> List[dict]:
     """Truncated and filler values in labelled fields: `Fødselsnummer: 14`, `150575-12345`, `Saksnummer: 2024-0000`."""
     defects = []

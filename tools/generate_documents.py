@@ -3764,6 +3764,15 @@ def evaluate_section(
         return "retry", None
 
     text, heading_problems = sections_mod.normalise_section(raw_text, section.heading)
+    # `Fødselsnummer: 4114 5323` with a planned telephone number after the label is that number under the wrong
+    # label, not a cut fødselsnummer: the label is corrected and the value stays.
+    text, relabelled_ids = review.relabel_misplaced_id_labels(
+        text, [(pv.type, pv.value) for pv in (record.planned[i] for i in section.items) if pv.value],
+        lambda etype: genres_mod.field_label(etype, record.form))
+    if relabelled_ids:
+        entry = {**tag, "stage": "id_label_corrected", "ok": True, "detail": relabelled_ids}
+        state.gate_log.append(entry)
+        section.log.append(entry)
     text, meta_ok, meta_hits = _drop_meta_statements(state, k, text, _document_literals(record))
     # A header line with a cut, filler or invented value is taken out rather than the section written again.
     text, dropped_lines = review.drop_defective_lines(text, _document_literals(record), allow_date_header=(k == 0))
