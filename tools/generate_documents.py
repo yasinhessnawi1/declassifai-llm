@@ -2619,8 +2619,9 @@ def build_insert_prompt(record: Record, draft: str, values) -> str:
         f"Nedenfor er en del av et dokument på {form_name}. Det mangler "
         f"{'én ting' if len(values) == 1 else 'noe'} som må stå ORDRETT, tegn for tegn:\n{block}\n\n"
         f"{DRAFT_OPEN}\n{draft}\n{DRAFT_CLOSE}\n\n"
-        f"Oppgave: {task}Ikke gjenta noe som står i teksten, ikke skriv nye navn, datoer eller tall, og "
-        f"ikke legg til noe annet om personen. {end}"
+        f"Oppgave: {task}Ikke gjenta noe som står i teksten. Ikke skriv nye navn, datoer eller tall: bruk bare "
+        f"navn som allerede står i teksten eller i punktene over, eller et pronomen. Ikke legg til noe annet om "
+        f"personen. {end}"
     )
     return prompt + "\n" + MANIFEST_SENTINEL + "\n" + "\n".join(manifest)
 
