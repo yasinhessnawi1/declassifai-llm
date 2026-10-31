@@ -95,6 +95,7 @@ class RecallTagger:
         self._tagger_module = tagger_module
         torch.set_num_threads(max(1, min(self.threads, tagger_module.cpu_budget())))
         self._meta = json.load(open(os.path.join(self.checkpoint, "tagger.json"), encoding="utf-8"))
+        tagger_module.adopt_checkpoint_types(self._meta)
         self._tok = AutoTokenizer.from_pretrained(self.checkpoint, trust_remote_code=True)
         model = tagger_module.Tagger(self._meta["base"])
         model.load_state_dict(torch.load(os.path.join(self.checkpoint, "tagger.pt"), map_location="cpu", weights_only=True))

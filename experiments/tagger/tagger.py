@@ -319,13 +319,17 @@ def cpu_budget():
     return max(1, n)
 
 
-def predict(args):
+def adopt_checkpoint_types(meta):
+    """Size the heads to the checkpoint's type list; one trained before FIELD_LABEL has the 59 PII heads only."""
     global TYPES, T2I
-    meta = json.load(open(os.path.join(args.ckpt, "tagger.json")))
     if meta["types"] != TYPES:
-        # A checkpoint trained before FIELD_LABEL has the 59 PII heads only.
         assert meta["types"] == TYPES[:len(meta["types"])], "type list changed since training"
         TYPES = meta["types"]; T2I = {t: i for i, t in enumerate(TYPES)}
+
+
+def predict(args):
+    meta = json.load(open(os.path.join(args.ckpt, "tagger.json")))
+    adopt_checkpoint_types(meta)
     torch.set_num_threads(cpu_budget())
     tok = AutoTokenizer.from_pretrained(args.ckpt, trust_remote_code=True)
     model = Tagger(meta["base"])
