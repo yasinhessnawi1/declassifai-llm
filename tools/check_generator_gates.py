@@ -82,12 +82,14 @@ import statistics
 import subprocess
 import sys
 import tempfile
+from datetime import date
 from typing import Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import check_dataset_leakage as leakage  # noqa: E402
 import gendoc_audit as audit  # noqa: E402
+import gendoc_casefile as casefile_mod  # noqa: E402
 import gendoc_coherence as coherence  # noqa: E402
 import gendoc_data as data  # noqa: E402
 import gendoc_dataset as dataset_mod  # noqa: E402
@@ -258,9 +260,11 @@ def _values(prompt: str, kind: str = "VALUE") -> List[str]:
                         if line.startswith(kind + "|")) if v not in role_words]
 
 
-def _drop(text: str, prompt: str, k: int) -> str:
-    for value in [v for v in _values(prompt) + _values(prompt, "CLAUSE_SEEDED") if len(v) > 4][:k]:
-        text = text.replace(value, "")
+def _drop(text: str, prompt: str, k: int, distinct: bool = False) -> str:
+    """Take the first `k` values out of a text; with `distinct`, each leaves a different word behind, so the mock's
+    stock sentences do not become one sentence repeated (which G22 would reject before G2 looked)."""
+    for n, value in enumerate([v for v in _values(prompt) + _values(prompt, "CLAUSE_SEEDED") if len(v) > 4][:k]):
+        text = text.replace(value, f"uten{'abcdefghijklmnopqrstuvwxyz'[n % 26]}{n}" if distinct else "")
     return text
 
 
@@ -1194,7 +1198,7 @@ class SectionInjectingMock(MockBackend):
             name, target = SECTION_CASES.get(idx, ("clean", 0))
             k, n = (int(x) for x in re.search(r"SECTION\|(\d+)\|(\d+)\|", prompt).groups())
             droppable = [v for v in _values(prompt) + _values(prompt, "CLAUSE_SEEDED") if len(v) > 4]
-            wants = {"missing_value_repair": 1, "missing_value_section3": 4, "missing_value_all": 4}.get(name, 0)
+            wants = {"missing_value_repair": 1, "missing_value_section3": 4, "missing_value_all": 6}.get(name, 0)
             if name == "date_other_format" and not any(gates.plain_date(v) for v in _values(prompt)):
                 continue
             if name == "phone_under_fnr_label" and not any(re.fullmatch(r"(?:\+47 )?\d{4} \d{4}", v) for v in _values(prompt)):
@@ -1214,7 +1218,7 @@ class SectionInjectingMock(MockBackend):
         if name == "missing_value_section3":
             return _drop(text, prompt, 3), True
         if name == "missing_value_all":
-            return _drop(text, prompt, 99), True
+            return _drop(text, prompt, 99, distinct=True), True
         if name == "phone_under_fnr_label":
             phone = next(v for v in _values(prompt) if re.fullmatch(r"(?:\+47 )?\d{4} \d{4}", v))
             return text.replace(phone, "\nFødselsnummer: " + phone + "\n", 1), True
@@ -1279,7 +1283,9 @@ def section_cases(taxonomy_index, clause_bank, partition, out_dir: str) -> Tuple
             a == (2 if i == k else 1) for i, a in enumerate(attempts))
         all_once = bool(plan) and all(a == 1 for a in attempts)
         base = accepted and plan is not None and st.attempt == 1
-        detail = f"sections={len(attempts)} attempts={attempts} doc_attempt={st.attempt} fired_in={k}"
+        detail = (f"sections={len(attempts)} attempts={attempts} doc_attempt={st.attempt} fired_in={k} "
+                  f"first_section_fail={section_fails[0]['stage'] if section_fails else None} "
+                  f"repairs_in_k={plan.sections[k].repairs_total if plan and k is not None else None}")
         if name == "missing_value_repair":
             passed = (base and k is not None and section_fails and section_fails[0]["stage"] == "G2_verbatim"
                       and section_fails[0]["section"] == k and plan.sections[k].repairs_total == 1
@@ -1334,6 +1340,15 @@ def section_cases(taxonomy_index, clause_bank, partition, out_dir: str) -> Tuple
         elif name == "truncated_section":
             passed = (base and section_fails and section_fails[0]["stage"] == "G10_truncated"
                       and section_fails[0]["section"] == k and only_k_again)
+        elif name == "clean_case_file":
+            # the program's header and closing blocks are in the text and in the labels; the sections hold 5 or 6
+            labelled = {v for vals in (st.result.get("output") or {}).values() for v in vals}
+            block_values = [st.record.planned[i].value for s_ in plan.sections for i in s_.fixed]
+            passed = (base and not section_fails and not joined_fails and all_once and bool(plan.header)
+                      and 5 <= len(plan.sections) <= 6 and plan.header in text
+                      and (not plan.closing or text.rstrip().endswith(plan.closing))
+                      and bool(block_values) and all(v in labelled for v in block_values))
+            detail += f" header_lines={len(plan.header.splitlines())} closing_lines={len(plan.closing.splitlines())}"
         else:
             passed = base and not section_fails and not joined_fails and all_once
         report(f"#{idx} {name}", bool(passed), detail)
@@ -1385,7 +1400,7 @@ def section_unit_checks(taxonomy_index, clause_bank, partition) -> bool:
     negative_bank = bank.pop("negatives")
     public_figures = set(data.PUBLIC_FIGURES)
     over_cap, unassigned, bad_heading, wrong_form = [], [], [], []
-    shares, seen_sections = [], []
+    shares, seen_sections, case_file_sections = [], [], []
     n_docs = 0
     for seed in range(60):
         profile = "case_file" if seed % 3 == 0 else "dense"
@@ -1403,7 +1418,10 @@ def section_unit_checks(taxonomy_index, clause_bank, partition) -> bool:
         negs = sorted(j for s in sp.sections for j in s.negatives)
         if items != list(range(len(rec.planned))) or negs != list(range(len(rec.planted_negatives))):
             unassigned.append(seed)
-        over_cap += [(seed, s.load) for s in sp.sections if s.load > sections_mod.MAX_ITEMS]
+        limit = sections_mod.CASE_FILE_MAX_ITEMS if profile == "case_file" else sections_mod.MAX_ITEMS
+        over_cap += [(seed, s.load) for s in sp.sections if s.load > limit]
+        if profile == "case_file":
+            case_file_sections.append(len(sp.sections))
         col = rec.form
         for s in sp.sections:
             if sections_mod.names_category(s.role_heading):
@@ -1421,10 +1439,13 @@ def section_unit_checks(taxonomy_index, clause_bank, partition) -> bool:
                 if rec.planned[i].party == "author" and s.index != len(sp.sections) - 1:
                     unassigned.append(("author_not_last", seed))
     report("every_item_in_one_section", not unassigned, f"documents={n_docs} problems={unassigned[:3]}")
-    report("at_most_7_items_per_section", not over_cap, f"over_cap={over_cap[:3]}")
+    report("at_most_7_items_per_section_8_in_a_case_file", not over_cap, f"over_cap={over_cap[:3]}")
+    report("case_files_have_5_or_6_sections", case_file_sections and set(case_file_sections) <= {5, 6}
+           and sections_mod.CASE_FILE_MIN_SECTIONS == 5 and sections_mod.CASE_FILE_MAX_SECTIONS == 6,
+           f"case_file_section_counts={dict(collections.Counter(case_file_sections))}")
     report("headings_neutral_and_in_form", not bad_heading and not wrong_form,
            f"category={bad_heading[:2]} wrong_form={wrong_form[:2]}")
-    report("sections_3_to_8", min(seen_sections) >= 3 and max(seen_sections) <= sections_mod.CASE_FILE_MAX_SECTIONS,
+    report("sections_3_to_8", min(seen_sections) >= 3 and max(seen_sections) <= sections_mod.MAX_SECTIONS,
            f"min={min(seen_sections)} max={max(seen_sections)} mean_load_spread={sum(shares) / len(shares):.1f}")
 
     # The prompt of section k carries only section k's values, the text before it, its
@@ -2252,10 +2273,13 @@ def record_checks(taxonomy_index, clause_bank: dict, partition: dict, out_dir: s
         counts = [len(d["output"][etype]) for d in run["docs"] if etype in d["output"]]
         shares[etype] = (sum(1 for c in counts if c == 1) / max(1, len(counts)), sum(1 for c in counts if c >= 2))
     bench_run = mock_dataset_run("benchmark", 120, 3, taxonomy_index, clause_bank, partition)
-    loads = [s.load for st in bench_run["states"] if st.section_plan is not None for s in st.section_plan.sections]
+    loads = [s.load for st in bench_run["states"] if st.section_plan is not None for s in st.section_plan.sections
+             if s.load <= (sections_mod.CASE_FILE_MAX_ITEMS if st.record.profile == "case_file" else sections_mod.MAX_ITEMS)]
+    over = [s.load for st in bench_run["states"] if st.section_plan is not None for s in st.section_plan.sections
+            if s.load > (sections_mod.CASE_FILE_MAX_ITEMS if st.record.profile == "case_file" else sections_mod.MAX_ITEMS)]
     repeated = sum(1 for st in bench_run["states"] if st.record and st.record.instances_realised)
     report("most_documents_stay_at_one_and_sections_stay_small",
-           all(share >= 0.5 and n >= 1 for share, n in shares.values()) and loads and max(loads) <= sections_mod.MAX_ITEMS
+           all(share >= 0.5 and n >= 1 for share, n in shares.values()) and loads and not over
            and repeated >= 10,
            f"share_at_exactly_one={ {t: round(s, 2) for t, (s, _n) in shares.items()} } "
            f"benchmark_docs_with_a_repeated_type={repeated} max_items_in_a_section={max(loads)}")
@@ -3784,8 +3808,8 @@ def second_reading_checks(taxonomy_index, clause_bank: dict, partition: dict, go
                                 negative_bank=negative_bank, dataset="benchmark")
         sp = sections_mod.build_plan(rec, random.Random(seed))
         loads.append((max(s.load for s in sp.sections), len(sp.sections)))
-    report("case_file_sections_hold_at_most_5_items", loads and max(m for m, _n in loads) <= sections_mod.CASE_FILE_MAX_ITEMS
-           and max(n for _m, n in loads) <= sections_mod.CASE_FILE_MAX_SECTIONS,
+    report("case_file_sections_hold_at_most_8_items_in_5_or_6_sections", loads and max(m for m, _n in loads) <= sections_mod.CASE_FILE_MAX_ITEMS
+           and sections_mod.CASE_FILE_MIN_SECTIONS <= min(n for _m, n in loads) and max(n for _m, n in loads) <= sections_mod.CASE_FILE_MAX_SECTIONS,
            f"documents={len(loads)} max_load={max(m for m, _n in loads)} sections={min(n for _m, n in loads)}..{max(n for _m, n in loads)}")
 
     # -- 7. through the pipeline --------------------------------------------------------------------------------------
@@ -3849,6 +3873,212 @@ def second_reading_checks(taxonomy_index, clause_bank: dict, partition: dict, go
            and st_stats.get("section_regenerations_G19_restatement", 0) == 1 and "den er avsluttet" not in st.result["text"],
            f"attempt={st.attempt} first={first(st)} regenerations={ {k: v for k, v in st_stats.items() if 'regenerations' in k} }")
     return ok
+
+def casefile_checks(taxonomy_index, clause_bank: dict, partition: dict, gold_v2_glob: str,
+                    bench_path: str = "data/synthetic/bench_v3/benchmark_batch_00000_labelled.jsonl") -> bool:
+    """The case-file shape: header and closing blocks, 5-6 larger sections with case content, the widened restatement
+    gate, `født <fnr>` rewritten, cast names that do not read as one person, no party noun for the subject."""
+    import random
+    import tempfile
+    ok = True
+
+    def report(name: str, passed: bool, detail: str) -> None:
+        nonlocal ok
+        ok &= bool(passed)
+        print(f"{'PASS' if passed else 'FAIL'} casefile {name:<58} {detail}")
+
+    gold = []
+    for path in sorted(glob.glob(gold_v2_glob)):
+        gold += [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
+    bench = ([json.loads(line) for line in open(bench_path, encoding="utf-8") if line.strip()]
+             if os.path.exists(bench_path) else [])
+
+    # -- 1. født <fnr> is rewritten, not rejected ------------------------------------------------------------------
+    cases = [
+        ("Han er født 13090389143 og bor i Bergen.", "Han har fødselsnummer 13090389143 og bor i Bergen."),
+        ("Kari Hansen, født 13090389143, kom.", "Kari Hansen, fødselsnummer 13090389143, kom."),
+        ("Ho er fødd 13090389143 og bur i Bergen.", "Ho har fødselsnummer 13090389143 og bur i Bergen."),
+        ("Mannen (født 13090389143) kom.", "Mannen (fødselsnummer 13090389143) kom."),
+        ("Han var født 13090389143.", "Han hadde fødselsnummer 13090389143."),
+    ]
+    got = [natural.rewrite_birth_cue(a, ["13090389143"])[0] for a, _b in cases]
+    report("birth_cue_before_a_national_id_is_rewritten", got == [b for _a, b in cases], str([g for g, (_a, b) in zip(got, cases) if g != b]))
+    keep = ["Han er født 120572 i Bergen.", "Han er født 12.05.1972.", "en mann født 5426100 og bosatt", "født 1980",
+            "Han er født 13090389143 og bor her."]
+    kept = [natural.rewrite_birth_cue(t, ["99999999999"])[0] for t in keep]
+    report("a_date_a_ddmmyy_another_number_and_a_foreign_id_are_left_alone", kept == keep, str(kept))
+    once = natural.rewrite_birth_cue(cases[0][0], [])[0]
+    report("the_rewrite_is_idempotent_and_leaves_the_number_character_for_character",
+           natural.rewrite_birth_cue(once, [])[0] == once and "13090389143" in once, once)
+    report("what_the_rewrite_cannot_fix_is_still_a_g18_defect",
+           bool(natural.birth_value_defects("en mann født 5426100 og bosatt"))
+           and not natural.birth_value_defects(natural.rewrite_birth_cue("Han er født 13090389143.", [])[0]),
+           "")
+    # the rewrite runs inside the section and document gates, labels untouched
+    bank = dataset_mod.select_clause_bank(clause_bank, partition, "benchmark")
+    negative_bank = bank.pop("negatives")
+    public_figures = set(data.PUBLIC_FIGURES)
+
+    def record_for(seed: int, genre: str, profile: str = "case_file", form: str = "nb"):
+        plan = _plan_for(seed, genre, profile, form, (3600, 5200), n_negatives=2, type_target=22)
+        return gen.sample_record(random.Random(seed), seed, plan, "seeded", taxonomy_index, bank, public_figures,
+                                 negative_bank=negative_bank, dataset="benchmark")
+
+    # -- 2. the widened restatement gate ---------------------------------------------------------------------------
+    clause = "i et fast forhold med Tove Halvorsen"
+    doc = (f"Bakgrunn\n\nKari Hansen er {clause}.\n\nVurdering\n\nSaken er vurdert etter loven.\n\n"
+           f"Oppfølging\n\nHun lever {clause} og har bodd der lenge.")
+    hits = natural.repeated_statements(doc, clauses=[clause])
+    report("a_clause_in_two_paragraphs_of_a_longer_document_is_found", any(h["code"] == "repeated_clause" for h in hits), str(hits)[:120])
+    report("the_same_clause_twice_in_one_paragraph_is_not_found",
+           not natural.repeated_statements(f"Bakgrunn\n\nKari er {clause}. Det varer. Hun er {clause}, sier hun.\n\nVurdering\n\nFerdig.",
+                                           clauses=[clause]), "")
+    section_hits = natural.repeated_statements(f"Hun lever {clause} og har bodd der lenge.",
+                                               f"Bakgrunn\n\nKari Hansen er {clause}.", clauses=[clause])
+    report("a_section_that_says_an_earlier_clause_again_is_found", any(h["code"] == "repeated_clause" for h in section_hits), "")
+    boiler = ("Innledning\n\nEtterforskar Dag Hagen har handsama saka.\n\nFunn\n\nDet er gjort funn i saka i mars.\n\n"
+              "Vurdering\n\nEtterforskar Dag Hagen har handsama saka og vurdert funna.")
+    report("x_har_handsama_saka_said_twice_is_found", any(h["code"] == "repeated_boilerplate" for h in natural.repeated_statements(boiler)), "")
+    report("x_har_handsama_saka_said_once_is_not", not natural.repeated_statements(boiler.split("\n\nVurdering")[0]), "")
+    same = "Innledning\n\nSaken ble sendt til nemnda i mars.\n\nFunn\n\nSaken ble sendt til nemnda i mars."
+    report("a_short_sentence_said_twice_word_for_word_is_found",
+           any(h["code"] == "repeated_sentence" for h in natural.repeated_statements(same)), "")
+    NAMEISH = {"PERSON", "ORGANIZATION", "ADDRESS", "LOCATION", "ANIMAL_INFO", "DATE_TIME", "EMPLOYMENT", "FIELD_LABEL",
+               "POSTAL_CODE", "URL", "EMAIL", "AGE"}
+
+    def labelled_clauses(d: dict) -> List[str]:
+        return [sp for ty, spans in d["output"].items()
+                if ty in taxonomy_index and taxonomy_index[ty]["tier"] in ("B", "C") and ty not in NAMEISH for sp in spans]
+
+    fired_gold = [d["id"] for d in gold if natural.repeated_statements(d["text_input"], clauses=labelled_clauses(d))]
+    parts = {"repeated_clause": 0, "repeated_sentence": 0, "repeated_boilerplate": 0}
+    would = collections.Counter()
+    for d in bench:
+        found = natural.repeated_statements(d["text_input"], clauses=labelled_clauses(d))
+        for code in {h["code"] for h in found}:
+            would[code] += 1
+    report("widened_restatement_gate_fires_on_none_of_gold_v2", len(gold) >= 400 and not fired_gold,
+           f"documents={len(gold)} fired={len(fired_gold)} limits: clause paragraphs={natural.CLAUSE_PARAGRAPH_LIMIT} "
+           f"sentences={natural.CLAUSE_SENTENCE_LIMIT} sentence_repeat={natural.SENTENCE_REPEAT_LIMIT} boilerplate={natural.BOILERPLATE_LIMIT}")
+    if bench:
+        n_any = sum(1 for d in bench if natural.repeated_statements(d["text_input"], clauses=labelled_clauses(d)))
+        report("bench_v3_documents_the_widened_gate_would_reject", True,
+               f"documents={len(bench)} would_reject={n_any} by_kind={dict(would)} (measured, not changed)")
+    del parts
+
+    # -- 3. cast names ------------------------------------------------------------------------------------------------
+    report("same_first_name_and_same_surname_stem_are_clashes",
+           [c["code"] for c in natural.cast_name_clashes(["Hanna Aaberg", "Hanna Aas"])] == ["cast_same_first_name"]
+           and [c["code"] for c in natural.cast_name_clashes(["Per Hansen", "Ola Hanssen"])] == ["cast_same_surname_stem"]
+           and not natural.cast_name_clashes(["Per Hansen", "Ola Lund", "Eva Strand"]), "")
+    clashing, n_rec = 0, 0
+    for seed in range(0, 150):
+        genre = _SECTION_GENRES[seed % len(_SECTION_GENRES)]
+        try:
+            rec_ = record_for(seed, genre, "case_file" if seed % 2 else "dense", "nn" if seed % 3 == 0 else "nb")
+        except Exception:
+            continue
+        n_rec += 1
+        clashing += bool(natural.cast_name_clashes([p.person.full_name for p in rec_.parties]))
+    report("sampled_records_have_no_two_people_with_one_first_name_or_surname_stem", n_rec >= 100 and clashing == 0,
+           f"records={n_rec} with_a_clash={clashing}")
+    subject = gen.Person("Hanna", "Aaberg", "F", date(1990, 1, 1))
+    other = gen._with_surname(gen.Person("Hanna", "Aas", "F", date(1980, 1, 1)), {"aaberg"}, set(), [subject])
+    report("a_cast_member_with_the_subjects_first_name_gets_another_name",
+           not natural.cast_name_clashes([subject.full_name, other.full_name]), f"{other.full_name}")
+
+    # -- 4. party nouns -----------------------------------------------------------------------------------------------
+    report("motparten_in_a_case_file_without_an_opposing_party_is_found",
+           bool(natural.party_noun_misuse("Motparten har bodd i Oslo.", "mattilsynet_inspection"))
+           and bool(natural.party_noun_misuse("Siktede ble avhørt.", "nav_decision")), "")
+    report("a_genre_with_an_opposing_party_may_use_the_noun",
+           not natural.party_noun_misuse("Motparten har bodd i Oslo. Siktede ble avhørt.", "court_judgment")
+           and not natural.party_noun_misuse("Sonja Skare bor i Oslo.", "nav_decision"), "")
+    gold_nouns = sum(1 for d in gold if natural.PARTY_NOUN_RE.search(d["text_input"]))
+    bench_nouns = sum(1 for d in bench if natural.PARTY_NOUN_RE.search(d["text_input"]))
+    report("party_noun_words_in_gold_and_bench_v3_measured", True,
+           f"gold_v2_documents_with_one={gold_nouns}/{len(gold)} (the gate is by genre, gold has none) "
+           f"bench_v3={bench_nouns}/{len(bench)}")
+    p = model_visible(gen.build_section_prompt(record_for(3, "mattilsynet_inspection"),
+                                               sections_mod.build_plan(record_for(3, "mattilsynet_inspection"), random.Random(3)), 1, []))
+    report("section_prompt_says_the_subject_is_not_the_opposing_party_where_there_is_none", "«motparten»" in p, "")
+
+    # -- 5. the case-file plan -----------------------------------------------------------------------------------------
+    problems, table = [], collections.defaultdict(list)
+    genre_list = sorted(casefile_mod.GENRE_CONTENT)
+    for seed in range(0, 3 * len(genre_list)):
+        genre = genre_list[seed % len(genre_list)]
+        try:
+            rec_ = record_for(seed, genre, "case_file", "nn" if seed % 3 == 0 else "nb")
+        except Exception:
+            continue
+        sp = sections_mod.build_plan(rec_, random.Random(seed))
+        fixed = [i for sec in sp.sections for i in sec.fixed]
+        head_idx = {i for i, _l, _v in casefile_mod.header_plan(rec_)}
+        subject_ids = [pv for pv in rec_.planned if pv.type in casefile_mod.HEADER_ORDER and pv.value_kind == "value"
+                       and pv.party in (None, "subject") and not pv.anchor and pv.type not in ("PERSON", "DATE_TIME")]
+        first_of_type = {}
+        for pv in subject_ids:
+            first_of_type.setdefault(pv.type, pv.value)
+        if not (5 <= len(sp.sections) <= 6):
+            problems.append((seed, "sections", len(sp.sections)))
+        if any(v not in sp.header for v in first_of_type.values()):
+            problems.append((seed, "identifier_not_in_header", [t for t, v in first_of_type.items() if v not in sp.header]))
+        if not all(i in sp.sections[0].items for i in head_idx):
+            problems.append((seed, "header_items_not_in_section_0"))
+        if any(i in sec.items for sec in sp.sections[1:-1] for i in fixed):
+            problems.append((seed, "fixed_item_in_a_middle_section"))
+        if sorted(i for sec in sp.sections for i in sec.items) != list(range(len(rec_.planned))):
+            problems.append((seed, "item_lost_or_twice"))
+        if any(sec.load > sections_mod.CASE_FILE_MAX_ITEMS for sec in sp.sections):
+            problems.append((seed, "overfull"))
+        if not all(sec.material for sec in sp.sections):
+            problems.append((seed, "section_without_material"))
+        if sp.header and rec_.form == "nn" and not sp.header.startswith(("Dato:", "Saksnummer:", "Namn:")):
+            problems.append((seed, "nn_label", sp.header.split("\n")[0]))
+        table[rec_.genre].append((len(sp.sections), len(rec_.planned) + len(rec_.planted_negatives), len(fixed),
+                                  max(sec.load for sec in sp.sections)))
+    report("case_file_plan_header_closing_fixed_items_and_5_6_sections", not problems and len(table) >= 28,
+           f"genres={len(table)} problems={problems[:3]}")
+    for genre in sorted(table):
+        rows = table[genre]
+        print(f"INFO casefile   {genre:<26} sections={sorted({r[0] for r in rows})} items(mean)={sum(r[1] for r in rows) / len(rows):.0f} "
+              f"in_blocks(mean)={sum(r[2] for r in rows) / len(rows):.1f} max_prose_load={max(r[3] for r in rows)}")
+    rec_c = record_for(7, "police_report")
+    sp_c = sections_mod.build_plan(rec_c, random.Random(7))
+    pr0 = model_visible(gen.build_section_prompt(rec_c, sp_c, 0, []))
+    prl = model_visible(gen.build_section_prompt(rec_c, sp_c, len(sp_c.sections) - 1, ["Innledning\n\nTekst."]))
+    report("section_prompts_name_the_case_content_as_a_range_and_not_a_length_to_fill",
+           "Selve saksinnholdet i denne delen" in pr0 and "2–4 setninger, ikke mer" in pr0
+           and any(m in pr0 for m in sp_c.sections[0].material)
+           and all(m in prl for m in sp_c.sections[-1].material), f"material={sp_c.sections[-1].material}")
+    report("the_last_section_prompt_has_appeal_material_and_says_the_contact_block_is_not_the_models",
+           ("Kontaktblokken" in prl) == bool(sp_c.closing) and bool(sp_c.sections[-1].material), f"closing={bool(sp_c.closing)}")
+    values_in_blocks = [rec_c.planned[i].value for sec in sp_c.sections for i in sec.fixed]
+    report("the_models_prompt_does_not_list_the_values_the_program_writes",
+           not any(f"«{v}»" in pr0 or f"«{v}»" in prl for v in values_in_blocks), f"values_in_blocks={len(values_in_blocks)}")
+
+    # -- 6. the post-pass ----------------------------------------------------------------------------------------------
+    import postpass_naturalness as postpass
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "in.jsonl")
+        text = ("Navn: Kari Hansen\n\nKari Hansen (vitne til hendelsen; kvinne, 17 år) er født 13090389143 og bor i Bergen. "
+                "Senere kom Kari Hansen (vitne til hendelsen; kvinne, 17 år) tilbake, født 13090389143, til byen.")
+        row = {"id": "T-1", "text_input": text, "output": {"PERSON": ["Kari Hansen"], "NATIONAL_ID": ["13090389143"],
+                                                           "GENDER": ["kvinne"], "AGE": ["17 år"]}}
+        with open(src, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        before = open(src, encoding="utf-8").read()
+        out_dir = os.path.join(tmp, "out")
+        res = postpass.postpass_file(src, out_dir, ["PERSON", "NATIONAL_ID", "GENDER", "AGE"])
+        out_row = json.loads(open(os.path.join(out_dir, "in.jsonl"), encoding="utf-8").readline())
+        report("postpass_rewrites_the_birth_cue_and_strips_the_repeated_parenthetical_labels_unchanged",
+               "har fødselsnummer 13090389143" in out_row["text_input"] and ", fødselsnummer 13090389143," in out_row["text_input"]
+               and out_row["text_input"].count("(vitne til hendelsen; kvinne, 17 år)") == 1
+               and out_row["output"] == row["output"] and not res["problems"] and res["documents_changed"] == 1
+               and open(src, encoding="utf-8").read() == before, f"changes={len(res['log'])}")
+    return ok
+
 
 def naturalness_checks(taxonomy_index, clause_bank: dict, partition: dict, gold_v2_glob: str,
                        bench_path: str = "data/synthetic/bench_v3/benchmark_batch_00000_labelled.jsonl") -> bool:
@@ -3997,9 +4227,17 @@ def naturalness_checks(taxonomy_index, clause_bank: dict, partition: dict, gold_
            "Skriv aldri flere setninger på rad på formen" in first_prompt and "ikke en gang til i andre ord" in first_prompt, "")
     id_lines = [pv for i in sp.sections[0].items for pv in [rec.planned[i]]
                 if pv.type in gen.ID_BLOCK_FIELD_TYPES and pv.value_kind == "value" and pv.party in (None, "subject")]
-    report("first_section_asks_for_identifiers_as_field_lines",
-           all(f"«{genres_mod.field_label(pv.type, rec.form)}: {pv.value}»" in first_prompt for pv in id_lines[:gen.ID_BLOCK_MAX_LINES]),
-           f"identifiers_in_first_section={len(id_lines)}")
+    if sp.header:
+        # a case file: the identifiers are the program's header block, so the prompt does not ask for them
+        report("first_section_has_the_identifiers_in_a_header_the_model_does_not_write",
+               all(f"{genres_mod.field_label(pv.type, rec.form)}: {pv.value}" in sp.header for pv in id_lines)
+               and not any(f"«{pv.value}»" in first_prompt for pv in id_lines)
+               and "allerede skrevet og står øverst" in first_prompt,
+               f"identifiers_in_the_header={len(id_lines)}")
+    else:
+        report("first_section_asks_for_identifiers_as_field_lines",
+               all(f"«{genres_mod.field_label(pv.type, rec.form)}: {pv.value}»" in first_prompt for pv in id_lines[:gen.ID_BLOCK_MAX_LINES]),
+               f"identifiers_in_first_section={len(id_lines)}")
 
     # -- 8. section plans: no section of identifiers only, none thin --------------------------------------------------------
     listy = thin = total = 0
@@ -5729,6 +5967,7 @@ def main() -> int:
     all_passed &= second_reading_checks(taxonomy_index, clause_bank, partition, args.gold_v2_glob)
     all_passed &= yield_checks(taxonomy_index, clause_bank, partition, args.gold_v2_glob)
     all_passed &= naturalness_checks(taxonomy_index, clause_bank, partition, args.gold_v2_glob)
+    all_passed &= casefile_checks(taxonomy_index, clause_bank, partition, args.gold_v2_glob)
     all_passed &= resume_checks(out_dir)
 
     clause_literals = ([pv.value for pv in states[16].record.planned if pv.value_kind == "clause" and pv.value]

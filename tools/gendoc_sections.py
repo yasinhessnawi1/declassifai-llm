@@ -50,6 +50,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+import gendoc_casefile as casefile
 import gendoc_gates as gates
 
 SECTION_PROFILES = {"dense", "case_file"}
@@ -58,12 +59,16 @@ TARGET_ITEMS = 5
 MAX_ITEMS = 7
 MIN_SECTIONS = 3
 MAX_SECTIONS = 8
-# A case file plants 25 items or more, and only 12 % of them were kept: a defect anywhere sent the whole
-# document back. Smaller sections lose less when one is redone, so a case file is planned at 4 items a section
-# (5 at most), with room for the extra sections.
-CASE_FILE_TARGET_ITEMS = 4
-CASE_FILE_MAX_ITEMS = 5
-CASE_FILE_MAX_SECTIONS = 10
+# A case file plants 25 items or more. Cut into eight to ten sections of at most five items it kept a defect from
+# costing the whole document, but every small section was filled by saying the facts of the others again. It is now
+# five or six sections: the subject's identifiers stand in a header block and the officer's contact values in a
+# closing block (both written by the program, `gendoc_casefile`), the prose carries the rest (up to eight items a
+# section), and each section is asked to write about the case's own content (legal basis, procedure, criteria,
+# appeal) rather than to fill its length with the facts.
+CASE_FILE_MIN_SECTIONS = 5
+CASE_FILE_MAX_SECTIONS = 6
+CASE_FILE_SIX_ABOVE = 26   # more prose items than this: six sections, else five
+CASE_FILE_MAX_ITEMS = 8
 HEADERLESS_SHARE = 0.25
 HEADER_CONTEXT_CHARS = 1500
 CONTEXT_BUDGET_CHARS = 3200
@@ -245,7 +250,10 @@ class Section:
         role_heading: The heading the section would carry; used in the prompt as
             its role even when no heading is printed.
         desc: What the section covers, in the document's language.
-        items: Indices into `Record.planned` realised in this section.
+        items: Indices into `Record.planned` realised in this section (the fixed ones included).
+        fixed: The subset of `items` the program writes (the header block of the first section, the closing block
+            of the last); the model is not asked for them and the section's text gets them from `SectionPlan`.
+        material: Case content (not personal data) the section is asked to write about.
         negatives: Indices into `Record.planted_negatives` planted in this section.
         chars: (min, max) characters the section is asked to be.
         draft: The latest generated text for the section, normalised, accepted or not;
@@ -268,6 +276,8 @@ class Section:
     desc: str
     items: List[int] = field(default_factory=list)
     negatives: List[int] = field(default_factory=list)
+    fixed: List[int] = field(default_factory=list)
+    material: List[str] = field(default_factory=list)
     chars: Tuple[int, int] = (200, 600)
     draft: str = ""
     raw: str = ""
@@ -282,7 +292,7 @@ class Section:
 
     @property
     def load(self) -> int:
-        return len(self.items) + len(self.negatives)
+        return len(self.items) - len(self.fixed) + len(self.negatives)
 
 
 @dataclass
@@ -294,12 +304,16 @@ class SectionPlan:
         headings_visible: False when the sections flow as paragraphs.
         family: The family whose sequence was used.
         redos_after_join: Sections regenerated because the joined document failed.
+        header: The header block of a case file (`Label: value` lines), written into the first section; "" otherwise.
+        closing: The closing block with the officer's contact values, written after the last section's text.
     """
 
     sections: List[Section]
     headings_visible: bool
     family: str
     redos_after_join: int = 0
+    header: str = ""
+    closing: str = ""
 
 
 def needs_sections(profile: str, n_items: int, pii_free: bool, mode: str = "auto") -> bool:
@@ -542,6 +556,11 @@ def _merge_thin_sections(record, sections: List[Section], bundles: List[dict], c
 def build_plan(record, rng: random.Random) -> SectionPlan:
     """Plan the sections of one record and assign every planned item to one.
 
+    A case file is planned differently from the rest: the subject's identifiers go to a header block and the
+    case officer's contact values to a closing block (`gendoc_casefile`), both written by the program and
+    carried by the plan (`SectionPlan.header`, `.closing`), and the remaining items are spread over five or six
+    sections that are each given case content to write about (`Section.material`).
+
     Args:
         record: A `generate_documents.Record` (read, not imported): `genre`,
             `form`, `length_band`, `planned` (each with `type`, `hint`, `value`,
@@ -549,16 +568,23 @@ def build_plan(record, rng: random.Random) -> SectionPlan:
         rng: RNG seeded from the record, so the plan is reproducible.
 
     Returns:
-        The `SectionPlan`: between `MIN_SECTIONS` and `MAX_SECTIONS` sections, each
-        holding at most `MAX_ITEMS` items where the items allow it.
+        The `SectionPlan`: between `MIN_SECTIONS` and `MAX_SECTIONS` sections (five or six for a case file), each
+        holding at most `MAX_ITEMS` items (`CASE_FILE_MAX_ITEMS`) where the items allow it.
     """
     n_items = len(record.planned) + len(record.planted_negatives)
     family = family_for(record.genre)
     case_file = getattr(record, "profile", None) == "case_file"
-    target, cap, most = ((CASE_FILE_TARGET_ITEMS, CASE_FILE_MAX_ITEMS, CASE_FILE_MAX_SECTIONS) if case_file
-                         else (TARGET_ITEMS, MAX_ITEMS, MAX_SECTIONS))
-    n = max(MIN_SECTIONS, math.ceil(n_items / target), math.ceil(n_items / cap))
-    n = min(n, most)
+    header_lines = casefile.header_plan(record) if case_file else []
+    officer, closing_lines = casefile.closing_plan(record) if case_file else (None, [])
+    fixed_head = {i for i, _l, _v in header_lines}
+    fixed_tail = {i for i, _l, _v in closing_lines}
+    prose_items = n_items - len(fixed_head) - len(fixed_tail)
+    if case_file:
+        target, cap = CASE_FILE_MAX_ITEMS, CASE_FILE_MAX_ITEMS
+        n = CASE_FILE_MAX_SECTIONS if prose_items > CASE_FILE_SIX_ABOVE else CASE_FILE_MIN_SECTIONS
+    else:
+        target, cap = TARGET_ITEMS, MAX_ITEMS
+        n = min(max(MIN_SECTIONS, math.ceil(n_items / target), math.ceil(n_items / cap)), MAX_SECTIONS)
     kinds = _fit_sequence(FAMILIES[family], n)
     n = len(kinds)
     headings = _pick_headings(rng, family, kinds, record.form,
@@ -569,6 +595,11 @@ def build_plan(record, rng: random.Random) -> SectionPlan:
                 for i, kind in enumerate(kinds)]
 
     bundles = sorted(_bundles(record), key=lambda b: (-len(b["members"]), min(b["members"]), b["negative"]))
+    fixed_all = fixed_head | fixed_tail
+    for bundle in bundles:
+        if not bundle["negative"]:
+            bundle["members"] = [m for m in bundle["members"] if m not in fixed_all]
+    bundles = [b for b in bundles if b["members"]]
     for bundle in bundles:
         size = len(bundle["members"])
 
@@ -576,9 +607,9 @@ def build_plan(record, rng: random.Random) -> SectionPlan:
             over = max(0, section.load + size - cap)
             return _rank(bundle["prefs"], section, n) * 1.5 + over * 10 + (section.load + size) * 0.6
 
-        target = min(sections, key=lambda s: (score(s), s.index))
-        (target.negatives if bundle["negative"] else target.items).extend(bundle["members"])
-        bundle["section"] = target.index
+        target_section = min(sections, key=lambda s: (score(s), s.index))
+        (target_section.negatives if bundle["negative"] else target_section.items).extend(bundle["members"])
+        bundle["section"] = target_section.index
 
     # An empty section would be asked to write a page of nothing in particular; move
     # the smallest movable bundle from the heaviest section into it.
@@ -596,17 +627,32 @@ def build_plan(record, rng: random.Random) -> SectionPlan:
             dst.append(m)
         move["section"] = empty.index
 
-    sections = _merge_thin_sections(record, sections, bundles, cap, n)
+    if not case_file:
+        sections = _merge_thin_sections(record, sections, bundles, cap, n)
+
+    header, closing = "", ""
+    if case_file:
+        if header_lines:
+            sections[0].items.extend(sorted(fixed_head))
+            sections[0].fixed.extend(sorted(fixed_head))
+            header = casefile.header_text(header_lines)
+        if closing_lines:
+            sections[-1].items.extend(sorted(fixed_tail))
+            sections[-1].fixed.extend(sorted(fixed_tail))
+            closing = casefile.closing_text(officer, closing_lines, record.form)
+        for sec in sections:
+            sec.material = casefile.section_material(record.genre, family, sec.kind, rng, last=sec.index == n - 1)
 
     for s in sections:
         s.items.sort()
         s.negatives.sort()
+        s.fixed.sort()
     lo, hi = record.length_band
     weights = [1.0 + s.load for s in sections]
     total = sum(weights)
     for s, w in zip(sections, weights):
         s.chars = (max(150, int(lo * w / total)), max(320, int(hi * w / total)))
-    return SectionPlan(sections, visible, family)
+    return SectionPlan(sections, visible, family, header=header, closing=closing)
 
 
 # -- Text handling ------------------------------------------------------------------
@@ -684,6 +730,23 @@ def normalise_section(raw: str, heading: Optional[str]) -> Tuple[str, List[dict]
     if heading:
         body = f"{heading}\n\n{body}"
     return body, problems
+
+
+def put_header(text: str, header: str, heading: Optional[str]) -> str:
+    """Put the header block into a first section: under its heading when it has one, else at the top."""
+    if not header or header in text:
+        return text
+    if heading and text.startswith(heading):
+        rest = text[len(heading):].lstrip("\n")
+        return f"{heading}\n\n{header}\n\n{rest}" if rest else f"{heading}\n\n{header}"
+    return f"{header}\n\n{text}" if text.strip() else header
+
+
+def put_closing(text: str, closing: str) -> str:
+    """Put the closing block after the text of a last section."""
+    if not closing or closing in text:
+        return text
+    return f"{text.rstrip()}\n\n{closing}"
 
 
 def join_sections(texts: Sequence[str]) -> str:
@@ -781,7 +844,7 @@ def summary(plan: SectionPlan, record) -> List[dict]:
             "index": s.index, "kind": s.kind, "heading": s.heading,
             "role_heading": s.role_heading, "heading_visible": s.heading is not None,
             "types": sorted({record.planned[i].type for i in s.items}),
-            "items": len(s.items), "negatives": len(s.negatives),
+            "items": len(s.items), "fixed": len(s.fixed), "negatives": len(s.negatives),
             "band_chars": list(s.chars), "chars": len(s.text),
             "attempts": s.attempts, "repairs": s.repairs_total, "audit_repairs": s.audit_repairs,
         })

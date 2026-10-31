@@ -227,3 +227,162 @@ def birth_value_defects(text: str) -> List[dict]:
         if not dm:
             out.append({"code": "birth_value_not_a_date", "match": (m.group(0) + "")[:60].strip()})
     return out
+
+
+# -- a national number after "født" is rewritten, not rejected -------------------------------------------------------
+
+_FNR_AFTER_BIRTH_RE = re.compile(r"(?P<pre>\b(?:[Ee]r|[Vv]ar)[ \t]+|,[ \t]*|\([ \t]*)(?P<word>født|fødd)[ \t]+(?P<fnr>\d{11})(?!\d)")
+
+
+def rewrite_birth_cue(text: str, national_ids: Sequence[str] = ()) -> Tuple[str, List[dict]]:
+    """Write `født 13090389143` as the national identity number it is.
+
+    * `er født 13090389143` becomes `har fødselsnummer 13090389143` (`var` becomes `hadde`);
+    * `, født 13090389143` and `(født 13090389143` become `, fødselsnummer 13090389143` and
+      `(fødselsnummer 13090389143`;
+    * the same for Nynorsk `fødd`.
+
+    Only an eleven-digit run is rewritten, and when `national_ids` is given only one of them: the value is
+    kept character for character, so a label on it stays where it was. A six-digit `ddmmyy`, a date and
+    any other number after `født` are left alone (`birth_value_defects` rejects the numbers that are not
+    dates).
+
+    Returns:
+        `(text, changes)` with one `{"from", "to"}` per rewrite.
+    """
+    changes: List[dict] = []
+    wanted = set(national_ids)
+
+    def _sub(m: "re.Match") -> str:
+        fnr = m.group("fnr")
+        if wanted and fnr not in wanted:
+            return m.group(0)
+        pre = m.group("pre")
+        if pre.strip().lower() in ("er", "var"):
+            new = ("har" if pre.strip().lower() == "er" else "hadde") + f" fødselsnummer {fnr}"
+        else:
+            new = f"{pre}fødselsnummer {fnr}"
+        changes.append({"from": m.group(0), "to": new})
+        return new
+
+    return _FNR_AFTER_BIRTH_RE.sub(_sub, text), changes
+
+
+# -- the same statement again: a labelled clause, a short sentence, "<Name> har handsama saka" (G22) --------------------
+
+CLAUSE_PARAGRAPH_LIMIT = 2   # a labelled clause may stand in at most one paragraph of a document of three or more
+CLAUSE_SENTENCE_LIMIT = 4    # ... and in at most three sentences (gold_v2: at most 3)
+SENTENCE_REPEAT_LIMIT = 2    # a short sentence (4-12 words, word for word) may not stand twice
+BOILERPLATE_LIMIT = 2        # "<Name> har handsama saka" may stand once
+_HANDLED_RE = re.compile(
+    r"\b(?:har|hadde)\s+(?:handsama|handsamet|behandla|behandlet|vurdert|vurdera|undersøkt|gjennomgått)\s+"
+    r"(?:saka|saken|søknaden|søknad|sakene)\b", re.IGNORECASE)
+
+
+def _sentence_key(sentence: str) -> str:
+    """The sentence in lower case with one space between words and no final stop."""
+    return re.sub(r"\s+", " ", sentence).strip(" .!?").lower()
+
+
+def repeated_statements(text: str, earlier: str = "", clauses: Sequence[str] = ()) -> List[dict]:
+    """The same statement made again: a labelled clause, a short sentence, a case-handling boilerplate.
+
+    * `repeated_clause`: a clause string in `clauses` (a labelled tier B/C span: the planted clauses of the
+      record, or the labelled clause spans of a gold document) that stands in two paragraphs of a document of
+      three or more paragraphs (against `earlier` too), or in `CLAUSE_SENTENCE_LIMIT` sentences. A fact is said
+      once; the other sections get new content.
+    * `repeated_sentence`: a sentence of 4 to 12 words that stands twice, word for word.
+    * `repeated_boilerplate`: `<Name> har handsama/behandlet saka` `BOILERPLATE_LIMIT` times.
+
+    Headings and field lines (which end in no full stop, or hold a colon label) are not sentences here.
+
+    Args:
+        text: The document, or the section being checked.
+        earlier: The text before `text` (the earlier sections); empty when `text` is the whole document.
+        clauses: The labelled clause strings to count.
+
+    Returns:
+        One entry per finding with a `code` and a `match`.
+    """
+    full = (earlier + "\n\n" + text) if earlier.strip() else text
+    pars = paragraphs(full)
+    own = paragraphs(text)
+    hits: List[dict] = []
+    sents = [s for s in sentences(full) if _is_prose(s)]
+    for clause in dict.fromkeys(c for c in clauses if c and len(c.split()) >= 2):
+        in_pars = [i for i, p in enumerate(pars) if clause in p]
+        in_sents = sum(1 for s in sentences(full) if clause in s)
+        where = ""
+        if len(pars) >= 3 and len(in_pars) >= CLAUSE_PARAGRAPH_LIMIT:
+            where = "paragraphs"
+        elif in_sents >= CLAUSE_SENTENCE_LIMIT:
+            where = "sentences"
+        if where and (not earlier.strip() or any(clause in p for p in own)):
+            hits.append({"code": "repeated_clause", "match": clause[:140], "in": where,
+                         "count": len(in_pars) if where == "paragraphs" else in_sents})
+    counts: Dict[str, int] = {}
+    for s in sents:
+        if 4 <= len(s.split()) <= 12:
+            sk = _sentence_key(s)
+            counts[sk] = counts.get(sk, 0) + 1
+    own_sents = {_sentence_key(s) for p in own for s in sentences(p) if _is_prose(s)}
+    for sk, n in counts.items():
+        if n >= SENTENCE_REPEAT_LIMIT and (not earlier.strip() or sk in own_sents):
+            hits.append({"code": "repeated_sentence", "match": sk[:140], "count": n})
+    handled = _HANDLED_RE.findall(full)
+    if len(handled) >= BOILERPLATE_LIMIT and (not earlier.strip() or _HANDLED_RE.search(text)):
+        hits.append({"code": "repeated_boilerplate", "match": handled[0], "count": len(handled)})
+    return hits
+
+
+# -- the cast: no two people who read as one --------------------------------------------------------------------------
+
+def _fold(name: str) -> str:
+    return name.casefold().replace("aa", "å")
+
+
+def surname_stem(surname: str) -> str:
+    """The first four letters of a surname, `aa` written as `å`: Hansen, Hanssen and Hans share `hans`."""
+    return _fold(surname.split()[-1] if surname.strip() else "")[:4]
+
+
+def cast_name_clashes(full_names: Sequence[str]) -> List[dict]:
+    """Pairs of people who share a first name or a surname stem (Hanna Aaberg and Hanna Aas; Hansen and Hanssen).
+
+    A reader (and a labeller) takes two such people for one: the later mention is read as the earlier person.
+    """
+    out = []
+    parsed = [(n, n.split()) for n in full_names if n and len(n.split()) >= 2]
+    for i, (a, pa) in enumerate(parsed):
+        for b, pb in parsed[i + 1:]:
+            if a == b:
+                out.append({"code": "cast_same_name", "names": [a, b]})
+            elif _fold(pa[0]) == _fold(pb[0]):
+                out.append({"code": "cast_same_first_name", "names": [a, b]})
+            elif surname_stem(a) == surname_stem(b) and len(surname_stem(a)) >= 3:
+                out.append({"code": "cast_same_surname_stem", "names": [a, b]})
+    return out
+
+
+# -- the subject is not a party noun ------------------------------------------------------------------------------------
+
+PARTY_NOUN_RE = re.compile(
+    r"\b(?:motpart(?:en)?|motparten|saksøker(?:en)?|saksøkte|tiltalte|siktede|fornærmede|innklaga|innklagede|"
+    r"ankende|ankemotpart(?:en)?)\b", re.IGNORECASE)
+OPPOSING_PARTY_GENRES = {
+    "police_report", "prosecution_decision", "restraining_order", "court_judgment", "digital_forensics_report",
+    "tenancy_dispute", "hr_grievance", "dismissal_letter", "whistleblowing_report", "inkasso_notice",
+}
+
+
+def party_noun_misuse(text: str, genre: str, allowed: Sequence[str] = ()) -> List[dict]:
+    """A party noun (`Motparten`, `Saksøkte`, `Siktede` ...) in a genre that has no opposing party.
+
+    A case file about one person's application, care plan or inspection has no counterparty; the model reaches
+    for `Motparten` when it needs a word for the subject. `allowed` holds words the plan itself planted.
+    """
+    if genre in OPPOSING_PARTY_GENRES:
+        return []
+    ok = {a.casefold() for a in allowed}
+    return [{"code": "party_noun", "match": m.group(0), "start": m.start()}
+            for m in PARTY_NOUN_RE.finditer(text) if m.group(0).casefold() not in ok]

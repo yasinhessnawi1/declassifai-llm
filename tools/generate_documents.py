@@ -191,6 +191,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import gendoc_audit as audit
+import gendoc_casefile as casefile_mod
 import gendoc_coherence as coherence
 import gendoc_consistency as consistency
 import gendoc_data as data
@@ -415,8 +416,9 @@ def _resample_until_no_collision(rng: random.Random, public_figures: Set[str], *
     raise RuntimeError("could not sample a non-colliding person after 50 attempts")
 
 
-def _with_surname(person: Person, taken: Set[str], public_figures: Set[str]) -> Person:
-    """Return `person` with a surname no one in `taken` has, or unchanged when theirs is free.
+def _with_surname(person: Person, taken: Set[str], public_figures: Set[str],
+                  others: Sequence[Person] = ()) -> Person:
+    """Return `person` with a surname no one in `taken` has, and a name that reads as nobody else's.
 
     The check run drew two unrelated staff who shared a surname -- an author "Espen Brekke" and a
     caseworker "Trond Brekke" -- and the document made them one person, or two authors. Every
@@ -424,24 +426,39 @@ def _with_surname(person: Person, taken: Set[str], public_figures: Set[str]) -> 
     seeded by the two names, so the sampler's own stream, and with it every record that never
     collides, is untouched.
 
+    No two people of a record share a first name or a surname stem either (a subject "Hanna Aaberg" and a
+    caseworker "Hanna Aas" were read as one person): when `others` holds someone with the same first name or
+    a surname that begins alike, the first name and the surname are drawn again.
+
     Args:
         person: The party whose surname may collide.
         taken: Surnames already in use in the record, lower-cased.
         public_figures: Embedded public-figure set (G3), so the new name is not a collision either.
+        others: The people already in the record.
 
     Returns:
-        The same person (first name, sex, birth date, nationality) with a free surname.
+        The same person (sex, birth date, nationality) with a free surname and a first name of their own.
     """
-    if person.last_name.lower() not in taken:
+    def clashes(first: str, last: str) -> bool:
+        return bool(natural.cast_name_clashes([f"{first} {last}"] + [o.full_name for o in others]))
+
+    if person.last_name.lower() not in taken and not clashes(person.first_name, person.last_name):
         return person
     pools = data.active_pools()
-    surnames = (pools.foreign_names[person.nationality][2] if person.nationality in pools.foreign_names
-                else pools.surnames)
+    if person.nationality in pools.foreign_names:
+        males, females, surnames = pools.foreign_names[person.nationality]
+        firsts = males if person.gender == "M" else females
+    else:
+        surnames = pools.surnames
+        firsts = pools.first_male if person.gender == "M" else pools.first_female
     rng = random.Random(zlib.crc32(f"{person.full_name}|{sorted(taken)}".encode("utf-8")))
-    for _ in range(100):
+    first, last = person.first_name, person.last_name
+    for _ in range(300):
+        if last.lower() not in taken and f"{first} {last}" not in public_figures and not clashes(first, last):
+            return Person(first, last, person.gender, person.birth_date, person.nationality)
         last = rng.choice(surnames)
-        if last.lower() not in taken and f"{person.first_name} {last}" not in public_figures:
-            return Person(person.first_name, last, person.gender, person.birth_date, person.nationality)
+        if clashes(person.first_name, last) or any(o.first_name.casefold() == first.casefold() for o in others):
+            first = rng.choice(firsts)
     return person
 
 
@@ -1730,7 +1747,7 @@ def sample_record(
     parties: List[Party] = [Party(person, None, "hovedpersonen", is_subject=True)]
     surnames_in_use = {person.last_name.lower()}
     if signatory:
-        signatory = _with_surname(signatory, surnames_in_use, public_figures)
+        signatory = _with_surname(signatory, surnames_in_use, public_figures, [p_.person for p_ in parties])
         surnames_in_use.add(signatory.last_name.lower())
         parties.append(Party(signatory, "author", signatory_role or "saksbehandler", staff=True))
     for (role, member), fixed in zip(cast, repaired):
@@ -1738,7 +1755,7 @@ def sample_record(
             continue
         if fixed.age != member.age(today):
             member = _with_age(member, fixed.age, rng, today)
-        member = _with_surname(member, surnames_in_use, public_figures)
+        member = _with_surname(member, surnames_in_use, public_figures, [p_.person for p_ in parties])
         surnames_in_use.add(member.last_name.lower())
         parties.append(Party(member, fixed.role, genres_mod.CAST_ROLES[fixed.role][form],
                              staff=fixed.role in _STAFF_ROLES))
@@ -2828,11 +2845,12 @@ def build_section_prompt(record: Record, plan: "sections_mod.SectionPlan", k: in
                   f"{record.length_band[0]}–{record.length_band[1]} teikn; denne delen skal vere om lag "
                   f"{lo_words}–{hi_words} ord, aldri meir enn {hi_words} ord.")
 
-    items = [record.planned[i] for i in section.items]
+    # What the program writes (the header and closing blocks of a case file) is not asked of the model.
+    items = [record.planned[i] for i in section.items if i not in section.fixed]
     negatives = [record.planted_negatives[i] for i in section.negatives]
     value_lines, clause_lines, negative_lines, item_manifest, marked = _item_blocks(
         record, items, negatives, rng)
-    if k == 0 and record.profile in ("case_file", "dense"):
+    if k == 0 and record.profile in ("case_file", "dense") and not plan.header:
         value_lines = _id_block_lines(record, items, value_lines)
     last = k == n - 1
     role = [f"Denne delen er {section.desc}."]
@@ -2856,6 +2874,24 @@ def build_section_prompt(record: Record, plan: "sections_mod.SectionPlan", k: in
     if not items and not negatives:
         role.append("Denne delen har ingen oppgitte verdier: skriv nøytral saksbehandlingstekst som passer til "
                     "rollen, uten nye personopplysninger.")
+    if k == 0 and plan.header:
+        role.append("Dokumentets identifikasjonsblokk (feltlinjene med navn, nummer og andre opplysninger om "
+                    "hovedpersonen) er allerede skrevet og står øverst; du skriver teksten som kommer etter den, "
+                    "ikke blokken og ingen feltlinjer. Hovedpersonen kan omtales med navn eller pronomen.")
+    if last and plan.closing:
+        role.append("Kontaktblokken (kontaktperson, e-post, telefon) settes inn av oss etter teksten din; skriv "
+                    "ingen kontaktlinjer, ingen e-postadresser og ingen telefonnumre selv.")
+    if section.material:
+        lo_s, hi_s = casefile_mod.MATERIAL_SENTENCES
+        role.append("Selve saksinnholdet i denne delen er det som hører til saksbehandlingen og ikke er personopplysninger. "
+                    "Skriv om dette med egne ord, så langt det passer i delen: "
+                    + "; ".join(section.material)
+                    + f". Omfanget er {lo_s}–{hi_s} setninger, ikke mer. Ingen nye navn, datoer eller tall utover "
+                    "paragrafhenvisningene, og aldri fakta om personene som allerede står i tidligere deler eller i "
+                    "listen. Er det mer plass i delen enn dette og verdiene trenger, skriv den kortere.")
+    if record.profile == "case_file" and not _genre_has_opposing_party(record.genre):
+        role.append("Dokumentet har ingen motpart. Hovedpersonen omtales med navn eller pronomen, aldri som "
+                    "«motparten», «saksøkte», «siktede» eller «fornærmede».")
 
     context = sections_mod.previous_context(previous)
     parts = [header, _subject_line(record), " ".join(role)]
@@ -2869,8 +2905,8 @@ def build_section_prompt(record: Record, plan: "sections_mod.SectionPlan", k: in
                      + "\n".join(clause_lines))
     if negative_lines:
         parts.append(_NEGATIVE_INTRO.strip("\n") + "\n" + "\n".join(negative_lines))
-    rules = _prompt_rules(record, {pv.type for pv in items}, marked, first_part=k == 0, section=True,
-                          items=items, negatives=bool(negatives))
+    rules = _prompt_rules(record, {pv.type for pv in items}, marked, first_part=k == 0 and not plan.header,
+                          section=True, items=items, negatives=bool(negatives))
     rules.append("Bruk bare personer, verdier og opplysninger som står i listen for denne delen eller i tidligere "
                  "deler; ikke legg til noe nytt om noen.")
     parts.append("Regler:\n" + "\n".join(f"{i}. {r}" for i, r in enumerate(rules, 1)))
@@ -3521,6 +3557,10 @@ def evaluate_candidate(
     if stripped_parens:
         state.gate_log.append({**stage_tag, "stage": "cast_parentheticals_stripped", "ok": True,
                                "detail": stripped_parens})
+    clean_text, birth_rewrites = natural.rewrite_birth_cue(
+        clean_text, [pv.value for pv in record.planned if pv.type == "NATIONAL_ID" and pv.value])
+    if birth_rewrites:
+        state.gate_log.append({**stage_tag, "stage": "birth_cue_rewritten", "ok": True, "detail": birth_rewrites})
     state.last_text = clean_text
     length_ok, length = gates.gate_length(clean_text, config.hard_max_chars)
     if not length_ok:
@@ -3643,6 +3683,16 @@ def evaluate_candidate(
     restating = natural.cross_section_restatement(clean_text)
     if restating:
         return fail("G22_restated_sentences", [{**h, "match": h["sentence"]} for h in restating])
+    again = natural.repeated_statements(
+        clean_text, clauses=_planned_clauses(record) + [span for spans in marked_spans.values() for span in spans])
+    if again:
+        return fail("G22_restated_sentences", again)
+    noun = natural.party_noun_misuse(clean_text, record.genre)
+    if noun:
+        return fail("G23_party_noun", noun)
+    clashes = natural.cast_name_clashes([p.person.full_name for p in record.parties])
+    if clashes:
+        return fail("G23_cast_names", clashes)
 
     names_to_check = [p.person.full_name for p in record.parties]
     g3_ok, g3_hits = gates.gate_name_collision(names_to_check, clean_text, public_figures, place_names, agency_names)
@@ -3858,6 +3908,15 @@ def _document_literals(record: Record) -> List[str]:
     return literals + [neg.found for neg in record.planted_negatives]
 
 
+def _genre_has_opposing_party(genre: str) -> bool:
+    return genre in natural.OPPOSING_PARTY_GENRES
+
+
+def _planned_clauses(record: Record) -> List[str]:
+    """The planted clause strings of a record (labelled tier B/C spans whose wording the document must keep)."""
+    return [pv.value for pv in record.planned if pv.value_kind == "clause" and pv.value]
+
+
 def evaluate_section(
     state: DocState, k: int, raw_text: str, finished: bool, *, taxonomy_index: Dict[str, dict],
     place_names: Set[str], agency_names: Set[str], config: GenerationConfig,
@@ -3899,7 +3958,22 @@ def evaluate_section(
         section.log.append(entry)
         return "retry", None
 
+    # The header and closing blocks of a case file are the program's lines: a draft that comes back for repair
+    # carries them already, so they are taken off here and put on again once the text is cleaned.
+    has_header = k == 0 and bool(plan.header)
+    has_closing = k == len(plan.sections) - 1 and bool(plan.closing)
+    if has_header:
+        raw_text = raw_text.replace(plan.header, "")
+    if has_closing:
+        raw_text = raw_text.replace(plan.closing, "")
     text, heading_problems = sections_mod.normalise_section(raw_text, section.heading)
+    # `født 13090389143` is the national identity number written as a birth: it is said with its own word.
+    text, birth_rewrites = natural.rewrite_birth_cue(
+        text, [pv.value for pv in record.planned if pv.type == "NATIONAL_ID" and pv.value])
+    if birth_rewrites:
+        entry = {**tag, "stage": "birth_cue_rewritten", "ok": True, "detail": birth_rewrites}
+        state.gate_log.append(entry)
+        section.log.append(entry)
     # `Fødselsnummer: 4114 5323` with a planned telephone number after the label is that number under the wrong
     # label, not a cut fødselsnummer: the label is corrected and the value stays.
     text, relabelled_ids = review.relabel_misplaced_id_labels(
@@ -3923,6 +3997,10 @@ def evaluate_section(
         entry = {**tag, "stage": "cast_parentheticals_stripped", "ok": True, "detail": stripped_parens}
         state.gate_log.append(entry)
         section.log.append(entry)
+    if has_header:
+        text = sections_mod.put_header(text, plan.header, section.heading)
+    if has_closing:
+        text = sections_mod.put_closing(text, plan.closing)
     section.draft = text
     if not finished:
         return fail("G10_truncated", "generation hit the token budget before end of sequence")
@@ -3982,6 +4060,15 @@ def evaluate_section(
     if restating:
         section.avoid = [h["restates"] for h in restating][:3]
         return fail("G22_restated_sentences", [{**h, "match": h["sentence"]} for h in restating])
+    # G22, widened: a planted clause already said in an earlier section, a short sentence said twice, "X har
+    # handsama saka" said again.
+    again = natural.repeated_statements(clean, earlier_prose, _planned_clauses(record))
+    if again:
+        section.avoid = [h["match"] for h in again][:3]
+        return fail("G22_restated_sentences", again)
+    noun = natural.party_noun_misuse(clean, record.genre)
+    if noun:
+        return fail("G23_party_noun", noun)
 
     planned = [record.planned[i] for i in section.items]
     negatives = [record.planted_negatives[i] for i in section.negatives]
@@ -4047,7 +4134,10 @@ def evaluate_section(
     slot_ok, slot_hits = gates.gate_slot_labels(clean, clauses + negative_texts)
     if not slot_ok:
         return fail("G9_slot", slot_hits)
-    tabular_ok, tabular_hits = gates.gate_tabular_dump(clean, literals + negative_texts)
+    # The header and closing blocks are field lines by design; the whole document is measured at the join.
+    block_values = {record.planned[i].value for i in section.fixed}
+    tabular_ok, tabular_hits = gates.gate_tabular_dump(
+        clean, [v for v in literals if v not in block_values] + negative_texts)
     if not tabular_ok:
         return fail("G13_tabular", tabular_hits)
     everything = _document_literals(record) + list(value_surfaces.values())
@@ -4448,7 +4538,7 @@ def run_generation(
         if stage == "G18_restatement" and isinstance(detail, list) and detail:
             return containing(detail[0].get("sentence", "")[:60])
         if stage in ("G18_record_defect", "G19_consistency", "G20_label_gate", "G21_template_prose",
-                     "G21_cast_parenthetical", "G22_restated_sentences") and isinstance(detail, list) and detail:
+                     "G21_cast_parenthetical", "G22_restated_sentences", "G23_party_noun") and isinstance(detail, list) and detail:
             for item in detail:
                 if not isinstance(item, dict):
                     continue
