@@ -298,6 +298,12 @@ _SECTION_FILLER_NB = [
     "Behandlingen har foregått innenfor de fastsatte fristene.",
     "Nødvendige varsler er sendt ut i god tid.",
     "Saksfremstillingen bygger på det som er kjent per i dag.",
+    "Tidligere vedtak i lignende saker er sett til ved avgjørelsen.",
+    "Regelverket er lest i sin nyeste utgave av den som skrev utkastet.",
+    "Kontoret har ført journal over alle henvendelser underveis.",
+    "Underveis er det gjort notater som ligger i arkivet.",
+    "Fremdriften er kontrollert mot den opprinnelige tidsplanen.",
+    "Ingen av de involverte har bedt om utsettelse.",
 ]
 _SECTION_FILLER_NN = [
     "Opplysningane er gjennomgåtte av sakshandsamar.",
@@ -316,6 +322,12 @@ _SECTION_FILLER_NN = [
     "Handsaminga har gått føre seg innanfor dei fastsette fristane.",
     "Nødvendige varsel er sende ut i god tid.",
     "Saksframstillinga byggjer på det som er kjent per i dag.",
+    "Tidlegare vedtak i liknande saker er sette til ved avgjerda.",
+    "Regelverket er lese i sin nyaste utgåve av den som skreiv utkastet.",
+    "Kontoret har ført journal over alle førespurnader undervegs.",
+    "Undervegs er det gjort notat som ligg i arkivet.",
+    "Framdrifta er kontrollert mot den opphavlege tidsplanen.",
+    "Ingen av dei involverte har bede om utsetjing.",
 ]
 
 

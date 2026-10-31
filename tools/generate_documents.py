@@ -198,6 +198,7 @@ import gendoc_dataset as dataset_mod
 import gendoc_gates as gates
 import gendoc_genres as genres_mod
 import gendoc_identifiers as ident
+import gendoc_naturalness as natural
 import gendoc_prose as prose
 import gendoc_recall as recall
 import gendoc_review as review
@@ -2177,13 +2178,17 @@ def _subject_line(record: Record) -> str:
         # let the model write a 17-year-old who "var til stades under møtet" with no word on whose son
         # he is. A person with a planted role word keeps the role word and gets the clause form.
         listed = "; ".join(
-            f"{p.person.full_name} ({role_word[p.role] + ', ' if p.role in role_word else ''}"
+            f"{p.person.full_name} – {role_word[p.role] + ', ' if p.role in role_word else ''}"
             f"{_cast_reason(p, record.form, p.role in role_word)}; "
-            f"{'kvinne' if p.person.gender == 'F' else 'mann'}, {p.person.age(record.today)} år)" for p in cast
+            f"{'kvinne' if p.person.gender == 'F' else 'mann'}, {p.person.age(record.today)} år" for p in cast
         )
         subject_line += (f" Andre personer som er nevnt i saken: {listed}. "
                          "Bruk bare disse navnene, og bare om disse personene. Første gang en av dem nevnes, "
-                         "sier teksten hvorfor personen er med, med relasjonen eller rollen oppgitt i parentesen.")
+                         "sier teksten hvorfor personen er med, med relasjonen eller rollen oppgitt etter streken. "
+                         "Kjønn og alder i oversikten er til deg, så du velger riktige pronomen og ord: skriv dem "
+                         "ikke ut, og skriv aldri en parentes med rolle, kjønn eller alder bak et navn, verken første "
+                         "gang eller senere (en verdi i listen over verdier med kjønn eller alder er det eneste "
+                         "unntaket). Senere omtaler du personen bare med navn eller pronomen.")
     return subject_line
 
 
@@ -2224,8 +2229,9 @@ def _item_blocks(record: Record, planned: Sequence[PlannedValue],
             if pv.type == "GENDER":
                 # Left as a bare field the word is dropped; it has to stand in a description of the person.
                 value_lines.append(f"- «{pv.value}» – {pv.field_label.lower()}{hint}: ordet skal stå i en "
-                                   f"beskrivelse av personen, for eksempel «en {pv.value} som ...» eller «Navn er "
-                                   f"en {pv.value}», aldri som et eget felt")
+                                   f"beskrivelse av personen, for eksempel «en {pv.value} som ...» eller «Navn "
+                                   f"({pv.value}) ...», aldri som et eget felt og aldri som en setning som bare "
+                                   f"sier at personen er en {pv.value}")
             else:
                 value_lines.append(f"- «{pv.value}» – {pv.field_label.lower()}{hint}")
             manifest.append(f"VALUE|{pv.type}|{pv.value}")
@@ -2268,10 +2274,15 @@ _NO_RESTATEMENT_RULE = (
 
 # A "Dato:" field belongs to the opening block only, the words "dokumentets dato" are the prompt's, not the
 # document's, a number never stands where a date belongs, and an animal has no conduct pattern or kin.
+_NO_LIST_PROSE_RULE = (
+    "Et nummer, en konto, en e-postadresse, et brukernavn eller en nettadresse fra listen står i en setning som også "
+    "sier noe om saken (hvem det gjelder, hva det brukes til, når eller hvorfor), for eksempel «Utbetalingen skjer "
+    "til konto ...» eller «Saken er registrert på studentnummer ...». Skriv aldri flere setninger på rad på formen "
+    "«Han har <ting> <verdi>.» eller «<Navn> har <ting> <verdi>.», og aldri en del som bare er slike setninger.")
 _DOCUMENT_SHAPE_RULE = (
     "En linje «Dato:» kan bare stå i identifikasjonsblokken øverst, aldri midt i teksten. Skriv aldri ordene "
     "«dokumentets dato». Et nummer (fødselsnummer, kontonummer eller annet) står aldri der en dato eller et årstall "
-    "hører hjemme. Dyr omtales bare med dyrets egne opplysninger: et dyr har ikke noe atferdsmønster og er ikke i "
+    "hører hjemme: aldri «født 12345678901», fødselsnummer skrives med ordet «fødselsnummer». Dyr omtales bare med dyrets egne opplysninger: et dyr har ikke noe atferdsmønster og er ikke i "
     "slekt med noen (en hund er ikke onkel til noen).")
 
 
@@ -2417,6 +2428,8 @@ def _prompt_rules(record: Record, planned_types: Set[str], marked: bool, *,
     if any(pv.value_kind == "clause" for pv in listed):
         rules.append(_NO_RESTATEMENT_RULE)
     rules.append(_DOCUMENT_SHAPE_RULE)
+    if any(pv.value_kind == "value" for pv in listed):
+        rules.append(_NO_LIST_PROSE_RULE)
     where = "denne delen" if section else "dette dokumentet"
     if "CASE_NUMBER" not in planned_types:
         rules.append(f"{where.capitalize()} har ikke noe saksnummer og ingen referanse. Skriv ingen linje "
@@ -2597,7 +2610,8 @@ def build_insert_prompt(record: Record, draft: str, values) -> str:
         elif pv is not None and pv.type == "GENDER":
             who = subject if pv.party in (None, "subject") else (pv.hint or "personen")
             who = who or "hovedpersonen"
-            what = f"kjønnet til {who}, som del av en beskrivelse av personen (for eksempel «{who} er en {value}»)"
+            what = (f"kjønnet til {who}, som del av en beskrivelse av personen (for eksempel «en {value} som ...»; "
+                    f"aldri «{who} er en {value}»)")
         elif pv is not None and pv.value_kind == "value":
             what = pv.field_label + (f" ({pv.hint})" if pv.hint else "")
         else:
@@ -2607,13 +2621,18 @@ def build_insert_prompt(record: Record, draft: str, values) -> str:
         if pv is not None and pv.anchor:
             manifest.append(f"ROLE|{value}|{pv.anchor}")
     block = "\n".join(lines)
+    weave = ("Setningen skal være saksbehandlingstekst der verdien inngår i noe som sies om saken (for eksempel "
+             "«Utbetalingen skjer til konto ...», «Saken er registrert på studentnummer ...», «Kontakt skjer på "
+             "e-post ...», «Opplysningene ble gitt ... »), ikke bare si at personen har den. Den skal ikke ha formen "
+             "«Han har <ting> <verdi>» eller «<Navn> har <ting> <verdi>», og ikke begynne med et navn eller "
+             "«Han»/«Hun» og «har». ")
     if len(values) == 1:
         task = (f"Skriv EN ny setning (høyst 30 ord) som passer inn i teksten over og som inneholder «{values[0]}» "
-                "ordrett. ")
+                f"ordrett. {weave}")
         end = "Svar bare med setningen."
     else:
         task = (f"Skriv {len(values)} nye setninger, én per punkt og i samme rekkefølge (høyst 30 ord hver), som "
-                "passer inn i teksten over. Hver setning skal inneholde sin verdi ordrett, tegn for tegn. ")
+                f"passer inn i teksten over. Hver setning skal inneholde sin verdi ordrett, tegn for tegn. {weave}")
         end = "Svar bare med setningene, én setning per linje, uten nummer og uten punkttegn."
     prompt = (
         f"Nedenfor er en del av et dokument på {form_name}. Det mangler "
@@ -2638,11 +2657,73 @@ def insert_sentences(draft: str, reply: str, values: Sequence[str]) -> str:
     used: Set[int] = set()
     for value in values:
         for i, ln in enumerate(lines):
-            if i not in used and value in ln:
+            if i not in used and value in ln and not natural.is_template_sentence(ln):
                 used.add(i)
                 result = insert_sentence(result, ln)
                 break
     return result
+
+
+# Types whose value is a field of an identification block when the section has one.
+FIELD_LINE_TYPES = {"NATIONAL_ID", "STUDENT_ID", "VISA_NUMBER", "PASSPORT", "DRIVER_LICENSE", "IDENTITY_CARD",
+                    "CASE_NUMBER", "TAX_ID", "MILITARY_ID", "INSURANCE_NUMBER", "PHONE", "EMAIL", "BANK_ACCOUNT",
+                    "IBAN", "ADDRESS", "ORG_NUMBER", "LICENSE_PLATE"}
+
+
+def _field_block_end(lines: List[str]) -> Optional[int]:
+    """Index of the last line of the first run of field lines in the first dozen lines, or None."""
+    start = next((i for i, ln in enumerate(lines[:12]) if gates.is_field_line(ln.strip())), None)
+    if start is None:
+        return None
+    end = start
+    while end + 1 < len(lines) and gates.is_field_line(lines[end + 1].strip()):
+        end += 1
+    return end
+
+
+def place_values(record: Record, draft: str, values: Sequence[str]) -> Tuple[str, List[str], List[dict]]:
+    """Put the missing values where a real document would have them, without a model call.
+
+    * An identifier of the subject goes into the section's field block as a `Label: value` line, when the
+      section opens with one.
+    * A gender word goes after the first mention of the person it describes, as an appositive: `Kari Hansen (kvinne)`.
+
+    Everything else is left for a sentence the model writes. The draft is otherwise untouched.
+
+    Returns:
+        `(draft, values still missing, what was placed)`.
+    """
+    placed: List[dict] = []
+    left: List[str] = []
+    text = draft
+    for value in values:
+        pv = next((p for p in record.planned if p.value == value), None)
+        done = False
+        if pv is not None and not pv.anchor and pv.value_kind == "value":
+            if pv.type in FIELD_LINE_TYPES and getattr(pv, "party", None) in (None, "subject"):
+                lines = text.split("\n")
+                end = _field_block_end(lines)
+                if end is not None:
+                    label = genres_mod.field_label(pv.type, record.form)
+                    lines.insert(end + 1, f"{label}: {value}")
+                    text = "\n".join(lines)
+                    placed.append({"value": value, "how": "field_line", "label": label})
+                    done = True
+            elif pv.type == "GENDER":
+                if getattr(pv, "party", None) in (None, "subject"):
+                    person = getattr(record, "person", None)
+                else:
+                    party = next((p for p in record.parties if p.role == pv.party), None)
+                    person = party.person if party is not None else None
+                name = person.full_name if person is not None else None
+                m = re.search(re.escape(name) + r"(?![\w(])(?!\s*\()", text) if name else None
+                if m:
+                    text = text[:m.end()] + f" ({value})" + text[m.end():]
+                    placed.append({"value": value, "how": "appositive", "name": name})
+                    done = True
+        if not done:
+            left.append(value)
+    return text, left, placed
 
 
 def insert_sentence(draft: str, sentence: str) -> str:
@@ -2666,6 +2747,38 @@ def insert_sentence(draft: str, sentence: str) -> str:
 
 _CONTINUATION_DESC = ("løpende tekst i hele setninger, som fortsettelsen av et dokument der de "
                       "tidligere delene allerede er skrevet")
+
+
+# The types of the subject's own identifiers that belong in the opening identification block of a case file or a
+# dense document, as `Label: value` lines (at most four, with the name line the block's five).
+ID_BLOCK_FIELD_TYPES = ("NATIONAL_ID", "STUDENT_ID", "VISA_NUMBER", "PASSPORT", "DRIVER_LICENSE", "IDENTITY_CARD",
+                        "CASE_NUMBER", "TAX_ID", "MILITARY_ID", "INSURANCE_NUMBER", "PHONE", "EMAIL")
+ID_BLOCK_MAX_LINES = 4
+
+
+def _id_block_lines(record: Record, items: Sequence[PlannedValue], value_lines: List[str]) -> List[str]:
+    """Ask the first section to give the subject's identifiers as field lines of the identification block.
+
+    An identifier written into running text became "Han har studentnummer 2798664."; in the block it is
+    `Studentnummer: 2798664`, where a case file keeps it. Only values of the subject are moved, and at most
+    `ID_BLOCK_MAX_LINES` of them.
+    """
+    out = list(value_lines)
+    moved = 0
+    for pv in items:
+        if moved >= ID_BLOCK_MAX_LINES:
+            break
+        if pv.type not in ID_BLOCK_FIELD_TYPES or pv.value_kind != "value" or pv.anchor \
+                or getattr(pv, "party", None) not in (None, "subject"):
+            continue
+        for i, line in enumerate(out):
+            if line.startswith(f"- «{pv.value}» –"):
+                label = genres_mod.field_label(pv.type, record.form)
+                out[i] = (f"- «{pv.value}» – {pv.field_label.lower()}: skriv den som en linje i identifikasjonsblokken "
+                          f"øverst, slik: «{label}: {pv.value}» (og ikke en gang til i løpende tekst)")
+                moved += 1
+                break
+    return out
 
 
 def build_section_prompt(record: Record, plan: "sections_mod.SectionPlan", k: int,
@@ -2719,6 +2832,8 @@ def build_section_prompt(record: Record, plan: "sections_mod.SectionPlan", k: in
     negatives = [record.planted_negatives[i] for i in section.negatives]
     value_lines, clause_lines, negative_lines, item_manifest, marked = _item_blocks(
         record, items, negatives, rng)
+    if k == 0 and record.profile in ("case_file", "dense"):
+        value_lines = _id_block_lines(record, items, value_lines)
     last = k == n - 1
     role = [f"Denne delen er {section.desc}."]
     if section.heading is not None:
@@ -2733,6 +2848,8 @@ def build_section_prompt(record: Record, plan: "sections_mod.SectionPlan", k: in
                    if last else " – dokumentet fortsetter i neste del."))
     role.append("Har du ikke mer nytt å skrive i denne delen, så skriv den kortere: fyll aldri på med fakta, "
                 "hendelser eller setninger som allerede står i tidligere deler.")
+    role.append("Det som allerede er sagt om en person (arbeidsgiver, slektskap, saksbehandler, datoer, nummer) sier du "
+                "ikke en gang til i andre ord: omtal personen med navn eller pronomen og skriv bare det som er nytt.")
     if section.avoid:
         role.append("Disse formuleringene står allerede i tidligere deler og skal ikke skrives igjen: "
                     + "; ".join(f"«{ph[:140]}»" for ph in section.avoid[:3]) + ".")
@@ -3398,6 +3515,12 @@ def evaluate_candidate(
         delete=state.section_plan is None)
     if not meta_ok:
         return fail("G16_meta_statement", meta_hits)
+    # A cast parenthetical ("(vitne til hendelsen; kvinne, 17 år)") belongs to the first mention of the person
+    # only; a later copy is taken out, the first one stays.
+    clean_text, stripped_parens = natural.strip_repeated_cast_parentheticals(clean_text)
+    if stripped_parens:
+        state.gate_log.append({**stage_tag, "stage": "cast_parentheticals_stripped", "ok": True,
+                               "detail": stripped_parens})
     state.last_text = clean_text
     length_ok, length = gates.gate_length(clean_text, config.hard_max_chars)
     if not length_ok:
@@ -3508,6 +3631,18 @@ def evaluate_candidate(
         document_date=record.today)
     if defects:
         return fail("G18_record_defect", defects)
+
+    # G21: prose that reads like a template: a run of "<subject> har <noun> <value>." sentences, the cast
+    # parenthetical again, or the same facts said again in other words in several paragraphs.
+    template = natural.template_prose(clean_text)
+    if template:
+        return fail("G21_template_prose", [{**h, "match": h["sentences"][0]} for h in template])
+    parens = natural.repeated_cast_parentheticals(clean_text)
+    if parens:
+        return fail("G21_cast_parenthetical", parens)
+    restating = natural.cross_section_restatement(clean_text)
+    if restating:
+        return fail("G22_restated_sentences", [{**h, "match": h["sentence"]} for h in restating])
 
     names_to_check = [p.person.full_name for p in record.parties]
     g3_ok, g3_hits = gates.gate_name_collision(names_to_check, clean_text, public_figures, place_names, agency_names)
@@ -3781,6 +3916,13 @@ def evaluate_section(
         entry = {**tag, "stage": "defective_lines_dropped", "ok": True, "detail": dropped_lines}
         state.gate_log.append(entry)
         section.log.append(entry)
+    # A cast parenthetical already written in an earlier section (or earlier in this one) is taken out.
+    earlier_text = "\n\n".join(sec.text for sec in plan.sections[:k] if sec.text)
+    text, stripped_parens = natural.strip_repeated_cast_parentheticals(text, earlier_text)
+    if stripped_parens:
+        entry = {**tag, "stage": "cast_parentheticals_stripped", "ok": True, "detail": stripped_parens}
+        state.gate_log.append(entry)
+        section.log.append(entry)
     section.draft = text
     if not finished:
         return fail("G10_truncated", "generation hit the token budget before end of sequence")
@@ -3830,6 +3972,16 @@ def evaluate_section(
     repeated_lists = gates.degenerate_lists(clean)
     if repeated_lists:
         return fail("G12_degenerate_list", repeated_lists)
+
+    # G21: a run of "<subject> har <noun> <value>." sentences, or a section made of them, is a list written as
+    # prose. G22: sentences that say again, in the same content words, what an earlier section says.
+    template = natural.template_prose(clean)
+    if template:
+        return fail("G21_template_prose", [{**h, "match": h["sentences"][0]} for h in template])
+    restating = natural.cross_section_restatement(clean, earlier_prose, limit=natural.SECTION_LIMIT)
+    if restating:
+        section.avoid = [h["restates"] for h in restating][:3]
+        return fail("G22_restated_sentences", [{**h, "match": h["sentence"]} for h in restating])
 
     planned = [record.planned[i] for i in section.items]
     negatives = [record.planted_negatives[i] for i in section.negatives]
@@ -4295,7 +4447,8 @@ def run_generation(
             return containing(str(detail[0]))
         if stage == "G18_restatement" and isinstance(detail, list) and detail:
             return containing(detail[0].get("sentence", "")[:60])
-        if stage in ("G18_record_defect", "G19_consistency", "G20_label_gate") and isinstance(detail, list) and detail:
+        if stage in ("G18_record_defect", "G19_consistency", "G20_label_gate", "G21_template_prose",
+                     "G21_cast_parenthetical", "G22_restated_sentences") and isinstance(detail, list) and detail:
             for item in detail:
                 if not isinstance(item, dict):
                     continue
@@ -4514,6 +4667,25 @@ def run_generation(
                     sec.repairs += 1
                     sec.repairs_total += 1
                     if use_insert:
+                        # what has a natural fixed place (a field line, an appositive) is placed without a model call
+                        placed_text, still_missing, placed = place_values(st.record, sec.draft, missing)
+                        if placed:
+                            stats["section_values_placed"] += len(placed)
+                            st.gate_log.append({"attempt": st.attempt, "section": k, "scope": "section",
+                                                "stage": "values_placed", "ok": True, "detail": placed})
+                            outcome, again = evaluate_section(
+                                st, k, placed_text, True, taxonomy_index=taxonomy_index, place_names=place_names,
+                                agency_names=agency_names, config=config)
+                            if outcome == "ok":
+                                sec.done = True
+                                st.queued.discard(k)
+                                _advance(st)
+                                continue
+                            if outcome != "repair":
+                                sec.done = False
+                                _section_failed(st, k)
+                                continue
+                            missing = again
                         stats["section_inserts"] += 1
                     queue.appendleft((st, "section_insert" if use_insert else "section_repair", (k, missing)))
                 else:

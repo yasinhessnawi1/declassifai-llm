@@ -98,6 +98,7 @@ import gendoc_recall as recall  # noqa: E402
 import gendoc_review as review  # noqa: E402
 import gendoc_identifiers as ident_mod  # noqa: E402
 import gendoc_genres as genres_mod  # noqa: E402
+import gendoc_naturalness as natural  # noqa: E402
 import gendoc_sections as sections_mod  # noqa: E402
 import generate_documents as gen  # noqa: E402
 import gendoc_store as store_mod  # noqa: E402
@@ -2660,7 +2661,7 @@ def document_date_checks(taxonomy_index, clause_bank: dict) -> bool:
             continue
         line = gen._subject_line(rec)
         wanted = [f"{age_on(rec.person.birth_date, rec.today)} år"] + [
-            f"{age_on(p.person.birth_date, rec.today)} år)" for p in rec.parties
+            f"{age_on(p.person.birth_date, rec.today)} år" for p in rec.parties
             if not p.is_subject and p.role != "author"]
         prompt_ok &= all(w in line for w in wanted)
     report("prompt_ages_at_doc_date", prompt_ok,
@@ -3849,6 +3850,179 @@ def second_reading_checks(taxonomy_index, clause_bank: dict, partition: dict, go
            f"attempt={st.attempt} first={first(st)} regenerations={ {k: v for k, v in st_stats.items() if 'regenerations' in k} }")
     return ok
 
+def naturalness_checks(taxonomy_index, clause_bank: dict, partition: dict, gold_v2_glob: str,
+                       bench_path: str = "data/synthetic/bench_v3/benchmark_batch_00000_labelled.jsonl") -> bool:
+    """Template prose, the cast parenthetical, restatement in other words, `født` + a non-date; and repair that places values."""
+    import random
+    ok = True
+
+    def report(name: str, passed: bool, detail: str) -> None:
+        nonlocal ok
+        ok &= bool(passed)
+        print(f"{'PASS' if passed else 'FAIL'} natural {name:<58} {detail}")
+
+    # -- 1. template prose (G21) -----------------------------------------------------------------------------------
+    run3 = ("Videre opplysninger\n\nHan har visumnummer E45686668. Han har kontonummer 48059876956. "
+            "Han har brukernavn abdirahman.jama10.")
+    sec2 = "Videre opplysninger\n\nHan har visumnummer E45686668. Han har kontonummer 48059876956."
+    named = "Abdirahman Jama har studentnummer 2798664. Han har e-postadresse abdirahmanjama4@live.no. Moren hans har telefon 40012345."
+    clean = ("Saken ble sendt til behandling 31.01.2025. Han har bodd i Sandnessjøen siden 2019. Utbetalingen skjer til "
+             "konto 48059876956, og han har fått beskjed om fristen. Hun har en sønn som går på skolen.")
+    report("run_of_three_template_sentences_is_found",
+           natural.template_prose(run3) and natural.template_prose(run3)[0]["length"] >= 3, str(natural.template_prose(run3))[:90])
+    report("section_of_two_template_sentences_is_found", bool(natural.template_prose(sec2)), "")
+    report("named_subjects_count_too", bool(natural.template_prose(named)), "")
+    report("ordinary_sentences_with_har_are_not_found", not natural.template_prose(clean), str(natural.template_prose(clean))[:80])
+    report("one_template_sentence_among_prose_is_not_found",
+           not natural.template_prose("Han har visumnummer E45686668. Saken ble sendt inn i går, og alle partene er varslet."), "")
+
+    # -- 2. the cast parenthetical ------------------------------------------------------------------------------------
+    cast = ("Ladan Jama (vitne til hendelsen; kvinne, 17 år) forklarte seg. Senere sa Ladan Jama (vitne til hendelsen; "
+            "kvinne, 17 år) at hun var til stede. Ola Berg (verge for hovedpersonen; mann, 45 år) møtte.")
+    stripped, removed = natural.strip_repeated_cast_parentheticals(cast)
+    report("repeated_cast_parenthetical_is_found", len(natural.repeated_cast_parentheticals(cast)) == 1, "")
+    report("strip_keeps_the_first_and_removes_the_copy",
+           stripped.count("(vitne til hendelsen; kvinne, 17 år)") == 1 and "Senere sa Ladan Jama at hun" in stripped
+           and "(verge for hovedpersonen; mann, 45 år)" in stripped and not natural.repeated_cast_parentheticals(stripped)
+           and removed == ["(vitne til hendelsen; kvinne, 17 år)"], f"removed={removed}")
+    s2, r2 = natural.strip_repeated_cast_parentheticals("Ladan Jama (vitne til hendelsen; kvinne, 17 år) kom.",
+                                                        "Ladan Jama (vitne til hendelsen; kvinne, 17 år) forklarte.")
+    report("strip_counts_the_earlier_sections", s2 == "Ladan Jama kom." and len(r2) == 1, f"{s2!r}")
+    report("other_parentheses_are_left_alone",
+           natural.strip_repeated_cast_parentheticals("A (se vedlegg 1) og B (se vedlegg 1).")[0] == "A (se vedlegg 1) og B (se vedlegg 1).", "")
+
+    # -- 3. restatement in other words (G22) ---------------------------------------------------------------------------
+    first = ("Abdirahman Jama er ansatt som renholder hos Havørn Renhold AS, og han identifiserer seg som etnisk somalisk.\n\n"
+             "Søknaden om opptak ble sendt inn av moren Agnes Lorentzen 31.01.2025.")
+    again = ("Abdirahman Jama er ansatt som renholder hos Havørn Renhold AS og identifiserer seg som etnisk somalisk.\n\n"
+             "Søknaden om opptak ble sendt inn av moren, Agnes Lorentzen, den 31.01.2025.\n\n"
+             "Saken ble behandlet av saksbehandler Kjell Gulbrandsen.")
+    pairs = natural.restated_sentences(again, first)
+    report("restating_sentences_are_found_against_earlier_sections", len(pairs) >= 2, f"pairs={len(pairs)}")
+    report("a_heading_or_field_line_repeated_is_not_a_restatement",
+           not natural.restated_sentences("Bakgrunn\n\nNavn: Kari Hansen\nFødselsnummer: 01019012345", "Bakgrunn\n\nNavn: Kari Hansen\nFødselsnummer: 01019012345"), "")
+    report("limit_is_three_for_a_document_two_for_a_section",
+           natural.DOCUMENT_LIMIT == 3 and natural.SECTION_LIMIT == 2
+           and not natural.cross_section_restatement(again, first, limit=3) and bool(natural.cross_section_restatement(again, first, limit=2)),
+           f"thresholds containment={natural.CONTAIN_THRESHOLD} min_words={natural.MIN_CONTENT_WORDS}")
+
+    # -- 4. a non-date after født ---------------------------------------------------------------------------------------
+    bad = ["en mann født 5426100 og bosatt", "Filip Vik er født 10069644568 og bor", "fødd 53 år, bosett", "født ABC"]
+    good = ["født 12.05.1972", "født 1980", "født 5. mars 1980", "født 120572 i Bergen", "født den 01.01.1970,", "fødd 3. mai 1985",
+            "født i Bergen", "fødselsdato: 12.05.1972"]
+    report("non_dates_after_foedt_are_found", all(natural.birth_value_defects(t) for t in bad[:3]),
+           str([bool(natural.birth_value_defects(t)) for t in bad]))
+    report("dates_and_years_after_foedt_are_accepted", not any(natural.birth_value_defects(t) for t in good),
+           str([t for t in good if natural.birth_value_defects(t)]))
+    report("birth_defect_is_a_record_defect", any(d.get("code") == "birth_value_not_a_date" for d in review.field_value_defects(bad[0])), "")
+
+    # -- 5. none of it fires on the gold_v2 documents; what bench_v3 would lose -----------------------------------------
+    gold = []
+    for path in sorted(glob.glob(gold_v2_glob)):
+        gold += [json.loads(line).get("text_input", "") for line in open(path, encoding="utf-8") if line.strip()]
+    fired = {"template": 0, "paren": 0, "restated": 0, "birth": 0}
+    for t in gold:
+        fired["template"] += bool(natural.template_prose(t))
+        fired["paren"] += bool(natural.repeated_cast_parentheticals(t))
+        fired["restated"] += bool(natural.cross_section_restatement(t))
+        fired["birth"] += bool(natural.birth_value_defects(t))
+    report("naturalness_gates_fire_on_none_of_gold_v2", len(gold) >= 400 and not any(fired.values()), f"documents={len(gold)} fired={fired}")
+    if os.path.exists(bench_path):
+        bench = [json.loads(line).get("text_input", "") for line in open(bench_path, encoding="utf-8") if line.strip()]
+        would = {"template": 0, "paren": 0, "restated": 0, "birth": 0}
+        for t in bench:
+            would["template"] += bool(natural.template_prose(t))
+            would["paren"] += bool(natural.repeated_cast_parentheticals(t))
+            would["restated"] += bool(natural.cross_section_restatement(t))
+            would["birth"] += bool(natural.birth_value_defects(t))
+        report("bench_v3_documents_each_gate_would_reject", True, f"documents={len(bench)} would_reject={would} (measured, not changed)")
+
+    # -- 6. repair places values -------------------------------------------------------------------------------------------
+    bank = dataset_mod.select_clause_bank(clause_bank, partition, "benchmark")
+    negative_bank = bank.pop("negatives")
+    public_figures = set(data.PUBLIC_FIGURES)
+    rec = None
+    for seed in range(40):
+        try:
+            plan7 = dataclasses.replace(_plan_for(seed, "nav_decision", "case_file", "nb", (3600, 4600),
+                                                  n_negatives=1, type_target=20),
+                                        forced_types=["GENDER", "STUDENT_ID", "BANK_ACCOUNT"])
+            cand = gen.sample_record(random.Random(seed), seed, plan7,
+                                     "seeded", taxonomy_index, bank, public_figures, negative_bank=negative_bank, dataset="benchmark")
+        except Exception:
+            continue
+        if any(pv.type == "GENDER" and pv.party in (None, "subject") for pv in cand.planned) and \
+                any(pv.type in gen.FIELD_LINE_TYPES and pv.value_kind == "value" and pv.party in (None, "subject") for pv in cand.planned):
+            rec = cand
+            break
+    if rec is None:
+        report("repair_places_values", False, "no record with a GENDER item and an identifier sampled")
+        return ok
+    name = rec.person.full_name
+    ident_pv = next(pv for pv in rec.planned if pv.type in gen.FIELD_LINE_TYPES and pv.value_kind == "value" and pv.party in (None, "subject"))
+    gender = next(pv for pv in rec.planned if pv.type == "GENDER" and pv.party in (None, "subject"))
+    block = f"Navn: {name}\nDato: 12.03.2025\n\n{name} søkte om opptak, og saken ble sendt til behandling i mars."
+    placed, left, how = gen.place_values(rec, block, [ident_pv.value, gender.value])
+    label = genres_mod.field_label(ident_pv.type, rec.form)
+    report("identifier_goes_into_the_field_block_as_a_field_line",
+           f"{label}: {ident_pv.value}" in placed.split("\n\n")[0] and any(h["how"] == "field_line" for h in how), f"label={label}")
+    report("gender_goes_after_the_name_as_an_appositive",
+           f"{name} ({gender.value})" in placed and gender.value not in left and f"er en {gender.value}" not in placed, "")
+    prose_only = f"{name} søkte om opptak, og saken ble sendt til behandling i mars."
+    p2, left2, how2 = gen.place_values(rec, prose_only, [ident_pv.value])
+    report("no_field_block_no_field_line_the_model_writes_a_sentence", p2 == prose_only and left2 == [ident_pv.value] and not how2, "")
+    p3, left3, _h3 = gen.place_values(rec, "En tekst uten navnet.", [gender.value])
+    report("gender_without_the_name_in_the_section_is_left_for_a_sentence", left3 == [gender.value] and p3 == "En tekst uten navnet.", "")
+    prompt = gen.build_insert_prompt(rec, prose_only, [ident_pv.value])
+    visible = model_visible(prompt)
+    report("insert_prompt_asks_for_a_sentence_with_other_content",
+           "saksbehandlingstekst" in visible and "Han har <ting> <verdi>" in visible, "")
+    gprompt = model_visible(gen.build_insert_prompt(rec, prose_only, [gender.value]))
+    report("insert_prompt_does_not_model_x_er_en_mann", f"aldri «{name} er en {gender.value}»" in gprompt, "")
+    reply = f"Han har studentnummer {ident_pv.value}.\nSaken er registrert på nummer {ident_pv.value} hos oss."
+    out = gen.insert_sentences(prose_only, reply, [ident_pv.value])
+    report("a_template_shaped_reply_is_not_inserted", "Han har studentnummer" not in out and "Saken er registrert på nummer" in out, f"{out[-80:]!r}")
+    only_template = gen.insert_sentences(prose_only, f"Han har studentnummer {ident_pv.value}.", [ident_pv.value])
+    report("when_the_only_reply_is_template_shaped_nothing_is_added", only_template == prose_only, "")
+
+    # -- 7. prompts ---------------------------------------------------------------------------------------------------------
+    line = gen._subject_line(rec)
+    cast_members = [p for p in rec.parties if not p.is_subject and p.role != "author"]
+    report("cast_line_has_no_parenthesis_with_gender_or_age",
+           not re.search(r"\([^)]*(?:kvinne|mann|\d+ år)[^)]*\)", line) and "skriv aldri en parentes" in line,
+           f"cast={len(cast_members)}")
+    sp = sections_mod.build_plan(rec, random.Random(3))
+    first_prompt = model_visible(gen.build_section_prompt(rec, sp, 0, []))
+    report("section_prompt_forbids_list_sentences_and_restating",
+           "Skriv aldri flere setninger på rad på formen" in first_prompt and "ikke en gang til i andre ord" in first_prompt, "")
+    id_lines = [pv for i in sp.sections[0].items for pv in [rec.planned[i]]
+                if pv.type in gen.ID_BLOCK_FIELD_TYPES and pv.value_kind == "value" and pv.party in (None, "subject")]
+    report("first_section_asks_for_identifiers_as_field_lines",
+           all(f"«{genres_mod.field_label(pv.type, rec.form)}: {pv.value}»" in first_prompt for pv in id_lines[:gen.ID_BLOCK_MAX_LINES]),
+           f"identifiers_in_first_section={len(id_lines)}")
+
+    # -- 8. section plans: no section of identifiers only, none thin --------------------------------------------------------
+    listy = thin = total = 0
+    for seed in range(60):
+        profile = "case_file" if seed % 2 == 0 else "dense"
+        pl = _plan_for(seed, _SECTION_GENRES[seed % len(_SECTION_GENRES)], profile, "nn" if seed % 3 == 0 else "nb",
+                       (3600, 4600) if profile == "case_file" else (2800, 4000), n_negatives=2,
+                       type_target=22 if profile == "case_file" else 16)
+        try:
+            r = gen.sample_record(random.Random(seed), seed, pl, "seeded", taxonomy_index, bank, public_figures,
+                                  negative_bank=negative_bank, dataset="benchmark")
+        except Exception:
+            continue
+        plan = sections_mod.build_plan(r, random.Random(seed))
+        for sec in plan.sections:
+            total += 1
+            if sec.index and sec.kind not in sections_mod.KEPT_KINDS:
+                listy += sections_mod._is_listy(r, sec)
+                thin += sec.load < sections_mod.MIN_SECTION_LOAD
+    report("no_inner_section_is_only_identifiers", listy == 0, f"sections={total} identifier_only={listy} thin={thin}")
+    return ok
+
+
 def yield_checks(taxonomy_index, clause_bank: dict, partition: dict, gold_v2_glob: str) -> bool:
     """Yield of case files and dense documents: surface forms, multi-value insertion, cross-section repetition."""
     ok = True
@@ -4639,7 +4813,7 @@ def prose_cast_checks(taxonomy_index, clause_bank: dict, partition: dict, gold_v
                     continue
                 listed += 1
                 reason = genres_mod.cast_reason(p.role, p.person.gender, form, p.role in role_word)
-                if f"{p.person.full_name} (" in line and reason in line:
+                if f"{p.person.full_name} – " in line and reason in line:
                     introduced += 1
                 else:
                     missing.append(f"{genre}/{p.role}")
@@ -5554,6 +5728,7 @@ def main() -> int:
     all_passed &= recall_and_consistency_checks(taxonomy_index, clause_bank, partition, args.gold_v2_glob)
     all_passed &= second_reading_checks(taxonomy_index, clause_bank, partition, args.gold_v2_glob)
     all_passed &= yield_checks(taxonomy_index, clause_bank, partition, args.gold_v2_glob)
+    all_passed &= naturalness_checks(taxonomy_index, clause_bank, partition, args.gold_v2_glob)
     all_passed &= resume_checks(out_dir)
 
     clause_literals = ([pv.value for pv in states[16].record.planned if pv.value_kind == "clause" and pv.value]

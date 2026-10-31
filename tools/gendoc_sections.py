@@ -470,6 +470,75 @@ def _bundles(record) -> List[dict]:
     return out
 
 
+# Types whose value is an identifier, a contact detail or a bare attribute: a section that holds nothing else has
+# no sentence of its own to write, and the model fills it with "Han har <noun> <value>." for each value.
+LISTY_TYPES = {
+    "NATIONAL_ID", "STUDENT_ID", "VISA_NUMBER", "BANK_ACCOUNT", "IBAN", "USERNAME", "URL", "EMAIL", "PHONE",
+    "PASSPORT", "DRIVER_LICENSE", "IDENTITY_CARD", "CASE_NUMBER", "TAX_ID", "MILITARY_ID", "INSURANCE_NUMBER",
+    "ORG_NUMBER", "LICENSE_PLATE", "IP_ADDRESS", "DEVICE_ID", "CRYPTO", "CREDIT_CARD", "FAX_NUMBER", "PASSWORD",
+    "SOCIAL_MEDIA", "FIREARMS_LICENSE", "VESSEL_REGISTRATION", "MEDICAL_LICENSE", "ADDRESS", "POSTAL_CODE",
+    "AGE", "GENDER", "DATE_OF_BIRTH", "NATIONALITY",
+}
+MIN_SECTION_LOAD = 3  # a section with fewer items than this has too little to say and pads with restatement
+KEPT_KINDS = {"assessment", "decision", "follow_up", "contact"}
+
+
+def _is_listy(record, section: Section) -> bool:
+    """Whether a section holds only identifiers and bare attributes: nothing for a sentence to be about."""
+    if section.negatives or not section.items:
+        return False
+    return all(record.planned[i].type in LISTY_TYPES and not getattr(record.planned[i], "anchor", None)
+               and getattr(record.planned[i], "party", None) in (None, "subject")
+               for i in section.items)
+
+
+def _merge_thin_sections(record, sections: List[Section], bundles: List[dict], cap: int, n: int) -> List[Section]:
+    """Fold a section that is too thin, or made only of identifiers, into the section that suits its items best.
+
+    A section with two bank-account numbers and nothing else is written as "Han har kontonummer ...": its
+    values go to a section that has people, events or findings to weave them into. The first section, the
+    closing sections and the kinds a family needs are kept, and so are `MIN_SECTIONS` sections.
+    """
+    stuck: Set[int] = set()  # sections no other section has room for
+
+    def thin(sec: Section) -> bool:
+        return (sec.load < MIN_SECTION_LOAD or _is_listy(record, sec)) and sec.index != 0 \
+            and sec.kind not in KEPT_KINDS and id(sec) not in stuck
+
+    while len(sections) > MIN_SECTIONS:
+        candidates = [sec for sec in sections if thin(sec)]
+        if not candidates:
+            break
+        victim = min(candidates, key=lambda sec: (sec.load, -sec.index))
+        rest = [sec for sec in sections if sec is not victim and sec.load + victim.load <= cap]
+        if not rest:
+            stuck.add(id(victim))
+            continue
+        first = victim.items[0] if victim.items else None
+        prefs = _prefs_for(record.planned[first]) if first is not None else NEGATIVE_PREFS
+
+        def score(sec: Section) -> float:
+            narrative = 0 if _is_listy(record, sec) or sec.load < MIN_SECTION_LOAD else -2
+            return _rank(prefs, sec, n) * 1.5 + sec.load * 0.6 + narrative
+
+        host = min(rest, key=lambda sec: (score(sec), sec.index))
+        host.items.extend(victim.items)
+        host.negatives.extend(victim.negatives)
+        for b in bundles:
+            if b.get("section") == victim.index:
+                b["section"] = host.index
+        sections = [sec for sec in sections if sec is not victim]
+    for i, sec in enumerate(sections):
+        for b in bundles:
+            if b.get("section") == sec.index:
+                b["section_new"] = i
+        sec.index = i
+    for b in bundles:
+        if "section_new" in b:
+            b["section"] = b.pop("section_new")
+    return sections
+
+
 def build_plan(record, rng: random.Random) -> SectionPlan:
     """Plan the sections of one record and assign every planned item to one.
 
@@ -526,6 +595,8 @@ def build_plan(record, rng: random.Random) -> SectionPlan:
             src.remove(m)
             dst.append(m)
         move["section"] = empty.index
+
+    sections = _merge_thin_sections(record, sections, bundles, cap, n)
 
     for s in sections:
         s.items.sort()

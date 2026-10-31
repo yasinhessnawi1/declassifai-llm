@@ -29,6 +29,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import gendoc_data as data
 import gendoc_gates as gates
+import gendoc_naturalness as natural
 
 # The types whose value is a clause: B1 and B2 decide where the span starts. MARITAL_STATUS is
 # included because `er gift` is as much a linking verb plus the fact as `er syk`.
@@ -769,6 +770,8 @@ def field_value_defects(text: str) -> List[dict]:
     for code, rx in _PLACEHOLDER_VALUE_RES:
         for m in rx.finditer(text):
             defects.append({"code": "placeholder_value", "kind": code, "match": m.group(0).strip()})
+    # a number, a name or a count where a birth date belongs: `født 5426100`
+    defects += natural.birth_value_defects(text)
     return defects
 
 
