@@ -1,6 +1,6 @@
 """Score two tagger prediction files on bench_v3_s100 with the A13 comparison harness and apply the per-type recall rule.
 
-    BENCH_DIR=<comparison harness dir, holds compare.py, common and bench_v3_s100/> \
+    SET=<bench_v3_s100 (default) | gold_v2 | gold2_v2> BENCH_DIR=<comparison harness dir, holds compare.py, common and bench_v3_s100/> \
     python experiments/tagger/compare_taggers.py OLD_PRED.jsonl NEW_PRED.jsonl OUT.json [OLD_NAME NEW_NAME]
 
 Both arms are "tagger + pattern rules, widen-only" exactly as score_arms.py builds the tagger arm. Per arm: tiers (exact and
@@ -15,11 +15,12 @@ import sys
 A13 = os.environ["BENCH_DIR"]
 os.chdir(A13)
 sys.path.insert(0, A13)
-SET = "bench_v3_s100"
+SET = os.environ.get("SET", "bench_v3_s100")
 import compare as C   # noqa: E402
 import common         # noqa: E402
 
-common.GOLD_PATTERNS[SET] = os.path.join(A13, SET, f"{SET}_gold.jsonl")
+if SET == "bench_v3_s100":
+    common.GOLD_PATTERNS[SET] = os.path.join(A13, SET, f"{SET}_gold.jsonl")
 NON_PII = C.NON_PII
 
 
