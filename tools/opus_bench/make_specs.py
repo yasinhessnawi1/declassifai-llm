@@ -304,6 +304,13 @@ ROLE_TITLES = {
     "parish_clerk": {"nb": "kirkeverge", "nn": "kyrkjeverje", "en": "parish administrator"},
     "dealer": {"nb": "selger", "nn": "seljar", "en": "salesman"},
 }
+KEY_DOMAINS = {"citizen_email": "nav.no", "nav_vedtak": "nav.no", "udi_letter": "udi.no", "police_report": "politiet.no", "interview_transcript": "politiet.no",
+               "court_judgment": "domstol.no", "firearms_application": "politiet.no", "crypto_fraud": "politiet.no", "tax_letter": "skatteetaten.no",
+               "insurance_claim": "fjordforsikring.no", "bank_letter": "vestlandsbanken.no", "debt_collection": "nordinkasso.no", "military_clearance": "mil.no",
+               "student_record": "uib.no", "school_message": "skolen.no", "kindergarten": "barnehagen.no", "gp_note": "legesenter.no",
+               "discharge_summary": "helse-bergen.no", "psych_note": "psykologpraksis.no", "genetic_counselling": "ous-hf.no", "inspection_report": "arbeidstilsynet.no",
+               "vet_record": "dyreklinikk.no", "church_civic": "kirken.no", "union_letter": "forbund.no", "customer_support": "kundeservice.no",
+               "travel_booking": "reisebyraa.no", "it_ticket": "firma.no", "gdpr_request": "advokatfirma.no", "estate_letter": "advokatfirma.no", "tenancy": "advokatfirma.no"}
 AGENCY_DOMAINS = {"welfare": ["nav.no"], "immigration": ["udi.no"], "police_justice": ["politiet.no", "domstol.no"], "health": ["helse-bergen.no", "ahus.no", "legesenter.no"],
                   "school": ["skole.no", "uio.no", "ntnu.no"], "finance": ["skatteetaten.no", "banken.no"], "military": ["mil.no"], "employment": ["firma.no"],
                   "private_business": ["firma.no"], "housing": ["advokatfirma.no"], "church_civic": ["kirken.no"], "any": ["firma.no"]}
@@ -468,7 +475,7 @@ def make_value(rng, t, ctx):
         p = ctx["owner"] = rng.choice(ctx["cast"])
         if rng.random() < 0.35 and ctx.get("org"):
             dom = re.sub(r"[^a-z]", "", ctx["org"].lower().replace("æ", "ae").replace("ø", "o").replace("å", "a"))[:14] + ".no"
-            return fold(ids.work_email_address(rng, p["first"].split()[0], p["last"], dom))
+            return fold(f"{p['first'].split()[0].lower()}.{p['last'].lower()}@{dom}")
         e = ids.email_address(rng, p["first"].split()[0], p["last"])
         return fold(e.split("@")[0]) + "@" + rng.choice(MAIL_DOMAINS)
     if t == "BANK_ACCOUNT":
@@ -484,7 +491,7 @@ def make_value(rng, t, ctx):
         v = ids.credit_card(rng).value.replace(" ", "")
         return rng.choice([v, " ".join(v[i:i + 4] for i in range(0, 16, 4))])
     if t == "CASE_NUMBER":
-        return ids.case_number(rng, max_year=ddate.year)
+        return ids.case_number(rng, year_hint=ddate.year if rng.random() < 0.7 else max(2018, ddate.year - 1), max_year=ddate.year)
     if t == "PASSPORT":
         return ids.passport_number(rng)
     if t == "DRIVER_LICENSE":
@@ -525,7 +532,8 @@ def make_value(rng, t, ctx):
     if t == "CRYPTO":
         return ids.crypto_address(rng)
     if t == "AGE":
-        a = subj["age"] if rng.random() < 0.7 else rng.choice(ctx["cast"]).get("age", rng.randint(5, 80))
+        ctx["owner"] = subj if rng.random() < 0.7 else rng.choice(ctx["cast"])
+        a = ctx["owner"].get("age", rng.randint(20, 70))
         return rng.choice([f"{a} år", f"{a} år gammel", f"{a}-årig"]) if lang != "en" else rng.choice([f"{a} years old", f"aged {a}", f"{a}-year-old"])
     if t == "GENDER":
         if lang == "en":
@@ -589,7 +597,70 @@ def kin_sex(text):
     return None
 
 
+FAMILY_WORDS = re.compile(r"\b(?:barn\w*|born\w*|sønn\w*|son\w*|datter\w*|dotter\w*|daughter|children|gift\w*|married|ektemann\w*|kona|kone\w*|wife|husband|fellesbarn|barnebarn\w*|grandchild\w*|skilt|divorced|enke\w*|widow\w*)\b", re.I)
+SCHOOL_WORDS = re.compile(r"\b(?:skole\w*|skule\w*|klasse\w*|kontaktlær\w*|school|pupil|elev\w*|eksamen|exam\w*)\b", re.I)
+
+
+def clause_fits(e, t, subj, ddate):
+    txt = e["text"]
+    years = [int(y) for y in re.findall(r"\b(19\d\d|20\d\d)\b", txt)]
+    if any(y > ddate.year for y in years) or any(y < subj["dob"].year + 3 for y in years):
+        return False
+    if subj["age"] < 25 and t in ("FAMILY_RELATION", "MARITAL_STATUS", "FINANCIAL", "ECONOMIC_STATUS") and FAMILY_WORDS.search(txt.split("{NAME}")[0]):
+        return False
+    if t == "EMPLOYMENT" and subj.get("_work_doc") and "{ORG}" not in txt:
+        return False
+    if t == "EMPLOYMENT" and re.search(r"arbeidsledig|unemployed|uføre|ufør|pensjonert|retired", txt, re.I) and subj.get("_work_doc"):
+        return False
+    if t == "FAMILY_RELATION" and re.search(r"\b(?:deres|dykkar|their)\b", txt, re.I):
+        return False
+    if subj["age"] < 6 and SCHOOL_WORDS.search(txt):
+        return False
+    m = re.search(r"siden (\d{4})|sidan (\d{4})|since (\d{4})", txt)
+    if m and int(next(g for g in m.groups() if g)) < subj["dob"].year + 18 and t in ("MARITAL_STATUS", "FAMILY_RELATION", "EMPLOYMENT"):
+        return False
+    return True
+
+
+UNION_ROLE = [(r"Tekna", r"ingeniør|engineer|utvikler|developer|IT|forsker|sivil"), (r"El og IT", r"elektriker|electrician|IT|montør|lærling i elektro"),
+              (r"Lokomotiv", r"lokfører|tog|train"), (r"Politiets", r"polit|police"), (r"Delta", r"kommune|helsefag|omsorg|care|assistent|renhold"),
+              (r"Journalist", r"journalist|redaktør|reporter|fotograf"), (r"bryggeri", r"bryggeri|brewery|lager|produksjon"), (r"Negotia", r"kontor|selger|kasse|butikk|sales|cashier|admin"),
+              (r"Musiker", r"musiker|musician|orkester"), (r"Skolenes|Unio", r"lærer|lærar|teacher|sjukepleiar|sykepleier|nurse"),
+              (r"Yngre leger", r"lege|doctor|physician"), (r"Seafarers|shipyard", r"sjø|seafarer|matros|maskinist|skip|ship|verft|shipyard|båt")]
+
+
+def union_fits(text, emp):
+    for u, roles in UNION_ROLE:
+        if re.search(u, text, re.I):
+            return bool(emp) and bool(re.search(roles, emp, re.I))
+    return True
+
+
+ROLE_ORG = [(r"sykepleier|sjukepleiar|nurse|helsefagarbeid|omsorg|care|lege|doctor|jordmor|pleie", ["Omsorgssenter", "Helsehus", "Sykehjem", "Legesenter"]),
+            (r"lærer|lærar|teacher|lektor|assistent i barnehage|barnehage", ["Montessoriskole", "Friskole", "Barnehage"]),
+            (r"lager|warehouse|sjåfør|driver|transport|truck", ["Logistikk", "Transport", "Lager"]),
+            (r"regnskap|rekneskap|account|økonomi|controller", ["Regnskap", "Revisjon"]),
+            (r"snekker|tømrer|elektriker|rørlegger|byggearbeid|carpenter|electrician|lærling", ["Bygg", "Elektro", "Rør", "Snekkeri"]),
+            (r"kokk|servitør|kafé|cafe|waiter|chef|bakeri|baker", ["Kafé", "Bakeri", "Restaurant"]),
+            (r"utvikler|utviklar|developer|IT|programmer|data", ["Data", "IT-Drift", "Systemer"]),
+            (r"selger|seljar|butikk|kasse|cashier|sales|shop", ["Landhandel", "Interiør", "Sport"]),
+            (r"fisk|fisker|sjømat|fishing|båt|mannskap|seafarer|matros", ["Sjømat", "Fiskeri", "Rederi"])]
+
+
+def org_for_role(rng, text):
+    for pat, words in ROLE_ORG:
+        if re.search(pat, text, re.I):
+            return f"{rng.choice(PLACES)[1]} {rng.choice(words)} AS"
+    return f"{rng.choice(PLACES)[1]} {rng.choice(['Drift', 'Service', 'Gruppen', 'Industri'])} AS"
+
+
 def fill_clause(text, ctx, rng, names=None, t=None):
+    if "{ORG}" in text and ctx.get("work_doc"):
+        ctx.setdefault("employers", [])
+        if not ctx.get("org_emitted"):
+            ctx["org"] = org_for_role(rng, text)
+        ctx["employers"].append(ctx["org"])
+        return text.replace("{ORG}", ctx["org"])
     if "{NAME}" in text:
         sex = kin_sex(text)
         rel = None
@@ -612,9 +683,7 @@ def fill_clause(text, ctx, rng, names=None, t=None):
         text = text.replace("{NAME}", rel["full"])
         rel["relation_text"] = text
     if "{ORG}" in text:
-        org = ctx.get("org")
-        if not org or ctx.get("org_used_for_employment"):
-            org = f"{rng.choice(ctx['subject']['last'] and [ctx['subject']['last'], rng.choice(PLACES)[1]])} {rng.choice(ORG_WORDS)} AS"
+        org = org_for_role(rng, text)
         ctx["org_used_for_employment"] = True
         ctx.setdefault("employers", []).append(org)
         text = text.replace("{ORG}", org)
@@ -627,6 +696,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--n", type=int, default=100)
     ap.add_argument("--seed", type=int, default=2611)
+    ap.add_argument("--replan", default="", help="comma-separated doc ids to replan in --existing, keeping type, structure, author and language")
+    ap.add_argument("--existing", default="")
     ap.add_argument("--training", default="/home/coder/llm_finetune/data/processed_d2_5/train.jsonl")
     args = ap.parse_args()
     rng = random.Random(args.seed)
@@ -637,6 +708,29 @@ def main():
     for t in bank:
         rng.shuffle(bank[t])
 
+    replan = [x for x in args.replan.split(",") if x]
+    existing = [json.loads(l) for l in open(args.existing, encoding="utf-8")] if args.existing else []
+    forced = {}
+    if replan:
+        title_key = {d["title"]: d["key"] for d in DOC_TYPES}
+        persona_key = {v: k for k, v in PERSONAS.items()}
+        kept = [x for x in existing if x["doc_id"] not in replan]
+        kept_text = "\n".join(v["text"] for x in kept for v in x["values"])
+        for x in kept:
+            for v in x["values"]:
+                if v["type"] == "PERSON":
+                    names.used.add(v["text"])
+        for t in bank:
+            for e in bank[t]:
+                stem = e["text"].split("{")[0].strip()
+                if stem and stem in kept_text:
+                    e["_used"] = True
+        for x in existing:
+            if x["doc_id"] in replan:
+                ak = next((k for k, v in PERSONAS.items() if x["author_persona"].startswith(v.split(":")[0])), None)
+                forced[x["doc_id"]] = (title_key[x["type"]], x["structure"], ak, x["language"][:2])
+        rng = random.Random(args.seed + 977)
+        names.rng = rng
     # Sequence: every type at least twice, no type twice in a row, combos unique.
     keys = [d["key"] for d in DOC_TYPES]
     seq = keys * 2 + rng.sample(keys, args.n - 2 * len(keys)) if args.n >= 2 * len(keys) else rng.sample(keys * 2, args.n)
@@ -648,14 +742,19 @@ def main():
     combos, coverage, specs = set(), Counter(), []
     lang_left = Counter({l: round(s * args.n) for l, s in LANG_SHARE})
 
+    if replan:
+        seq = [forced[d][0] for d in replan]
     for n, key in enumerate(seq):
         dt = by_key[key]
         for _ in range(200):
             lang = rng.choice([l for l in lang_left if lang_left[l] > 0] or ["nb"])
             structure = rng.choice(dt["structures"])
             author = rng.choice(dt["authors"])
+            if replan:
+                _, structure, fa, lang = forced[replan[n]]
+                author = fa or author
             combo = (key, structure, author, lang)
-            if combo not in combos:
+            if combo not in combos or replan:
                 break
         combos.add(combo)
         lang_left[lang] -= 1
@@ -664,7 +763,9 @@ def main():
         band, (lo, hi) = rng.choice(LENGTHS[:2] if "SMS" in structure or "chat" in structure.lower() else LENGTHS)
         if dt["key"] == "kindergarten":
             subj = subject_for(rng, names, ddate, "child", (1, 6))
-        elif dt["key"] in ("school_message", "barnevern_report"):
+        elif dt["key"] == "school_message":
+            subj = subject_for(rng, names, ddate, rng.choice(["child", "teen"]), (6, 17))
+        elif dt["key"] in ("barnevern_report",):
             subj = subject_for(rng, names, ddate, rng.choice(["child", "teen"]))
         elif dt["key"] in ("student_record", "cv", "cover_letter"):
             subj = subject_for(rng, names, ddate, rng.choice(["young", "adult"]))
@@ -674,6 +775,7 @@ def main():
             allowed = YOUNG_OK.get(dt["key"], ["young", "adult"] if dt["sector"] == "employment" else ["young", "adult", "elderly"])
             w = {"child": 8, "teen": 8, "young": 20, "adult": 48, "elderly": 16}
             subj = subject_for(rng, names, ddate, rng.choices(allowed, [w[a] for a in allowed])[0])
+        subj["_work_doc"] = dt["sector"] == "employment"
         cast = [subj]
         for _ in range(rng.randint(1, 4)):
             c = names.person(rng.choice("FM"), locale="no_NO" if rng.random() < 0.8 else None)
@@ -688,8 +790,8 @@ def main():
         org = None
         if rng.random() < 0.7:
             org_owner = rng.choice(cast)
-            org = rng.choice([f"{org_owner['last']} {rng.choice(ORG_WORDS)} AS", f"{rng.choice(PLACES)[1]} {rng.choice(ORG_WORDS)} AS",
-                              f"{rng.choice(ORG_WORDS)}huset {org_owner['last']} AS"])
+            org = rng.choice([f"{rng.choice(PLACES)[1]} {rng.choice(ORG_WORDS)} AS", f"{rng.choice(ORG_WORDS)}huset {rng.choice(PLACES)[1]} AS",
+                              f"{rng.choice(['Nord', 'Vest', 'Fjord', 'Tind', 'Elv', 'Skog', 'Kyst'])}{rng.choice(ORG_WORDS).lower()} AS"])
         relatives = []
         if subj["age_group"] in ("child", "teen"):
             for _ in range(2):
@@ -705,7 +807,9 @@ def main():
         cast += relatives
         for r in relatives:
             r.setdefault("sex", "F")
-        ctx = {"lang": lang, "subject": subj, "date": ddate, "cast": cast, "org": org, "relatives": list(relatives), "new_relatives": []}
+        if dt["sector"] == "employment" and not org:
+            org = f"{rng.choice(PLACES)[1]} {rng.choice(ORG_WORDS)} AS"
+        ctx = {"work_doc": dt["sector"] == "employment", "lang": lang, "subject": subj, "date": ddate, "cast": cast, "org": org, "relatives": list(relatives), "new_relatives": []}
 
         # Types: from the document type's weights, boosted toward types the set has seen least.
         k = {"tiny": rng.randint(2, 4), "short": rng.randint(3, 6), "medium": rng.randint(5, 9), "long": rng.randint(7, 13)}[band]
@@ -728,7 +832,7 @@ def main():
         if "ADDRESS" in chosen:
             chosen += [x for x in ("POSTAL_CODE", "LOCATION") if x not in chosen]
         if "ORGANIZATION" in chosen and not org:
-            org = ctx["org"] = f"{subj['last']} {rng.choice(ORG_WORDS)} AS"
+            org = ctx["org"] = f"{rng.choice(PLACES)[1]} {rng.choice(ORG_WORDS)} AS"
 
         values = []
 
@@ -736,6 +840,7 @@ def main():
             if v and not any(x["text"] == v and x["type"] == t for x in values):
                 values.append({"type": t, "text": v, "note": note})
 
+        chosen.sort(key=lambda t: 0 if t == "EMPLOYMENT" else 1)
         for t in chosen:
             coverage[t] += 1
             if t == "PERSON":
@@ -747,7 +852,7 @@ def main():
                     if rng.random() < 0.45:
                         add("PERSON", p["first"].split()[0].split("-")[0], f"first name of {p['full']}")
                     if rng.random() < 0.2:
-                        hon = (("Ms" if p["sex"] == "F" else "Mr") if lang == "en" else ("fru" if p["sex"] == "F" else "herr")) if rng.random() < 0.7 else ("Dr." if lang != "en" else "Dr")
+                        hon = ("Ms" if p["sex"] == "F" else "Mr") if lang == "en" else ("fru" if p["sex"] == "F" else "herr")
                         add("PERSON", f"{hon} {p['last']}", f"honorific and surname of {p['full']} (B21); a bare surname is never labelled, so do not write it alone")
             elif t in ("ADDRESS", "POSTAL_CODE", "LOCATION"):
                 if t != "ADDRESS" and any(x["type"] == "ADDRESS" for x in values):
@@ -764,6 +869,8 @@ def main():
                 else:
                     add("POSTAL_CODE", pc)
             elif t == "ORGANIZATION":
+                ctx["org_emitted"] = True
+                org = ctx["org"]
                 add("ORGANIZATION", org, "a business that is a subject of the document")
             elif t == "DATE_TIME":
                 for _ in range(rng.randint(1, 3)):
@@ -777,17 +884,21 @@ def main():
                 cands = [e for e in bank.get(t, []) if e.get("lang") == lang and not e.get("_used")
                          and subj["age_group"] in e.get("ages", [subj["age_group"]])
                          and e.get("sex", "any") in ("any", {"F": "female", "M": "male"}[subj["sex"]])
-                         and ("any" in e.get("sectors", ["any"]) or dt["sector"] in e.get("sectors", []) or dt["sector"] == "any")]
+                         and ("any" in e.get("sectors", ["any"]) or dt["sector"] in e.get("sectors", []) or dt["sector"] == "any")
+                         and clause_fits(e, t, subj, ddate)]
                 if not cands:
                     cands = [e for e in bank.get(t, []) if e.get("lang") == lang and not e.get("_used")
                              and subj["age_group"] in e.get("ages", [subj["age_group"]])
-                             and e.get("sex", "any") in ("any", {"F": "female", "M": "male"}[subj["sex"]])]
-                for e in cands[: 1 if rng.random() < 0.75 else 2]:
+                             and e.get("sex", "any") in ("any", {"F": "female", "M": "male"}[subj["sex"]]) and clause_fits(e, t, subj, ddate)]
+                if t == "TRADE_UNION":
+                    emp = " ".join(v["text"] for v in values if v["type"] == "EMPLOYMENT")
+                    cands = [e for e in cands if union_fits(e["text"], emp)]
+                for e in cands[: 1 if (rng.random() < 0.75 or t in ("EMPLOYMENT", "TRADE_UNION", "MARITAL_STATUS", "ACADEMIC_RECORD")) else 2]:
                     e["_used"] = True
                     add(t, fill_clause(e["text"], ctx, rng, names, t), "hint: " + e.get("note", ""))
                     if "{NAME}" in e["text"]:
                         pass
-                if t == "MARITAL_STATUS" and not cands:
+                if t == "MARITAL_STATUS" and not cands and subj["age"] >= 18:
                     add(t, rng.choice(["gift", "samboer", "skilt", "enke", "ugift"]) if lang != "en" else rng.choice(["married", "divorced", "cohabiting"]))
             else:
                 ctx["owner"] = None
@@ -824,9 +935,17 @@ def main():
                 add("EMPLOYMENT", title, f"the author's title, next to the name (B12)")
             if rng.random() < 0.6 and dt["sector"] not in ("family_child",):
                 ctx["owner"] = a
-                add("PHONE" if rng.random() < 0.5 else "EMAIL", make_value(rng, "PHONE", ctx) if rng.random() < 0.5 else fold(f"{a['first'].split()[0].lower()}.{a['last'].lower()}@{rng.choice(AGENCY_DOMAINS.get(dt['sector'], ['firma.no']))}"), f"the author's contact in the signature, belongs to {a['full']}")
+                if rng.random() < 0.5:
+                    add("PHONE", make_value(rng, "PHONE", ctx), f"the author's contact in the signature, belongs to {a['full']}")
+                else:
+                    add("EMAIL", fold(f"{a['first'].split()[0].lower()}.{a['last'].lower()}@{KEY_DOMAINS.get(dt['key']) or rng.choice(AGENCY_DOMAINS.get(dt['sector'], ['firma.no']))}"), f"the author's contact in the signature, belongs to {a['full']}")
         if dt["key"] in REF_TYPES and not any(v["type"] == "CASE_NUMBER" for v in values):
-            add("CASE_NUMBER", ids.case_number(rng, max_year=ddate.year), "the document's reference: Vår ref., Saksnr. or Sak")
+            add("CASE_NUMBER", ids.case_number(rng, year_hint=ddate.year, max_year=ddate.year), "the document's reference: Vår ref., Saksnr. or Sak")
+        # The owner of a contact value is named too.
+        for v in list(values):
+            m = re.match(r"belongs to (.+)$", v["note"])
+            if m and not any(x["type"] == "PERSON" and x["text"] == m.group(1) for x in values):
+                add("PERSON", m.group(1), "owner of a contact value")
         # Names used inside clauses must be PERSON values too.
         for p in cast:
             if any(p["full"] in v["text"] for v in values if v["type"] != "PERSON") and not any(v["text"] == p["full"] and v["type"] == "PERSON" for v in values):
@@ -880,7 +999,7 @@ def main():
         if "OCR" in structure:
             noise = "OCR noise in the prose only (rn read as m, 0 as O, broken lines); the values stay exact"
         spec = {
-            "doc_id": f"OPB-{n + 1:03d}",
+            "doc_id": replan[n] if replan else f"OPB-{n + 1:03d}",
             "language": {"nb": "nb (Bokmål)", "nn": "nn (Nynorsk)", "en": "en (English, in a Norwegian setting)"}[lang],
             "type": dt["title"],
             "structure": structure,
@@ -900,6 +1019,9 @@ def main():
         }
         specs.append(spec)
 
+    if replan:
+        new = {x["doc_id"]: x for x in specs}
+        specs = [new.get(x["doc_id"], x) for x in existing]
     with open(args.out, "w", encoding="utf-8") as f:
         for s in specs:
             f.write(json.dumps(s, ensure_ascii=False) + "\n")
