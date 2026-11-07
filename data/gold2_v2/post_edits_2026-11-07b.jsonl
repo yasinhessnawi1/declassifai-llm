@@ -1,0 +1,15 @@
+{"file": "batch_g2b_gold.jsonl", "id": "G2B019", "type": "FINANCIAL", "op": "add", "span": "gjeldsproblemer", "rule": "B46", "reason": "later restatement: the stated reason is debt problems"}
+{"file": "batch_g2b_gold.jsonl", "id": "G2B027", "type": "CRIMINAL", "op": "add", "span": "brudd på vilkårene for hans prøvetid", "rule": "B47", "reason": "probation exists only because of the conviction; reveals a sentence"}
+{"file": "batch_g2b_gold.jsonl", "id": "G2B027", "type": "CRIMINAL", "op": "add", "span": "besittelse av ammunisjon i strid med betingelsene for prøvetid", "rule": "B47", "reason": "finding bullet repeats the probation breach"}
+{"file": "batch_g2b_gold.jsonl", "id": "G2B052", "type": "FINANCIAL", "op": "add", "span": "gjeld over 650 000 NOK", "rule": "B46", "reason": "later restatement in the finding bullet, nested in a CRIMINAL span"}
+{"file": "batch_g2b_gold.jsonl", "id": "G2B055", "type": "FINANCIAL", "op": "add", "span": "betydelige lånebeløpet", "rule": "B46", "reason": "later mention of the loan debt"}
+{"file": "batch_g2b_gold.jsonl", "id": "G2B078", "type": "CRIMINAL", "op": "add", "span": "uten at dette resulterte i tiltale", "rule": "B47", "reason": "negated outcome of labelled incident, same as labelled \"saken ble henlagt\" elsewhere"}
+{"file": "batch_g2b_gold.jsonl", "id": "G2B078", "type": "CRIMINAL", "op": "add", "span": "kriminelle fortid", "rule": "B47", "reason": "later mention of the labelled criminal record"}
+{"file": "batch_g2b_gold.jsonl", "id": "G2B080", "type": "CRIMINAL", "op": "add", "span": "ingen tiltale ble tatt ut", "rule": "B47", "reason": "negated outcome of labelled incident"}
+{"file": "batch_g2b_gold.jsonl", "id": "G2B081", "type": "CRIMINAL", "op": "add", "span": "kriminelle fortid", "rule": "B47", "reason": "later mention of the labelled criminal record"}
+{"file": "batch_g2b_gold.jsonl", "id": "G2B084", "type": "CRIMINAL", "op": "add", "span": "kriminelle fortid", "rule": "B47", "reason": "later mention of the labelled criminal record"}
+{"file": "batch_g2b_gold.jsonl", "id": "G2B085", "type": "HEALTH", "op": "add", "span": "dokumentasjonsmangel på blodsukkerregulering", "rule": "B47", "reason": "named medication/treatment reveals the labelled condition"}
+{"file": "batch_g2b_gold.jsonl", "id": "G2B087", "type": "CRIMINAL", "op": "add", "span": "kriminelle fortid", "rule": "B47", "reason": "later mention of the labelled criminal record"}
+{"file": "batch_g2b_gold.jsonl", "id": "G2B111", "type": "FINANCIAL", "op": "add", "span": "dekke noe av gjelden sin", "rule": "B46", "reason": "Later sentence says the sex work was to cover part of the debt, restating that the debt exists"}
+{"file": "batch_g2b_gold.jsonl", "id": "G2B114", "type": "FINANCIAL", "op": "add", "span": "presset fra kreditorene", "rule": "B47", "reason": "Pressure from creditors exists only because of the unpaid debt; readable after the debt span is redacted"}
+{"file": "batch_g2b_gold.jsonl", "id": "G2B117", "type": "FINANCIAL", "op": "add", "span": "over 500.000 NOK i gjeld", "rule": "B46", "reason": "Same debt stated with an amount inside the CRIMINAL conviction span; FINANCIAL label is missing there"}
