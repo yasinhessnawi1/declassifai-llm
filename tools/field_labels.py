@@ -4,28 +4,43 @@
 The label is a non-PII type (docs/ANNOTATION_SPEC.md, B45): the value span never
 includes it, and the label is marked on its own so a model learns to tell the two apart.
 
-A label is marked when it is one of the closed list of field words below (`LABELS`) and
+Any word or phrase that announces a value is a label. Three forms are found:
 
-* it stands before a colon and a labelled value starts right after the colon, on the same
-  line or on the line below (`Telefon: 97512483`, `Telefon:\\n97512483`); or
-* it is an identifier or contact label (group `ident`) and its value is masked, empty or
-  malformed (`Fødselsnummer: [sladdet]`, `Fødselsnummer: 4114 5323`, `Deres ref: -`).
+(a) A label before a colon or a line break.
+    * From the closed list of field words below (`LABELS`): the value is a labelled span
+      (`Telefon: 97512483`, `Telefon:\\n97512483`), or, for an identifier or contact label (group
+      `ident`), masked, empty or malformed (`Fødselsnummer: [sladdet]`, `Deres ref: -`).
+    * From an open set: a short label (at most `OPEN_MAX_WORDS` words, starting with a capital
+      letter) that stands at the start of a field, directly before a colon or line break and a
+      labelled value that ends the field (`Kundenummer hos banken: Per Hansen`).
+(b) A message-header label from the closed list `HEADERS` (`Fra`, `Til`, `Kopi`, `Cc`, `Sendt`,
+    `Emne`, `Sendt per e-post til`, ...). With a colon any non-empty value follows; without one
+    the value is a labelled span that ends the field (`Fra Lars Olsen Til Kari Nilsen`).
+(c) A cue in running text directly before a value, from the closed list `_CUE_TYPES`, when the cue names
+    the value's kind (`organisasjonsnummer 898358356`, `registrert med 967037354 MVA`,
+    `telefon 912 34 567`). Only spaces or `nr.` / `no.` stand between the cue and the value, and
+    the value is a labelled span of a type the cue accepts. The span includes the `nr.`.
+
+Value spans are unchanged: the value only, never its label.
 
 Labels are returned as character offsets. `add_field_labels` turns them into the distinct
 strings the dataset format stores (`output["FIELD_LABEL"]`); the string-to-token projection
-used by the taggers marks a FIELD_LABEL string only where a colon (or a line break) follows
-it, see `label_occurrences`, which is the same test run on a string.
+used by the taggers marks a FIELD_LABEL string only where a colon or line break follows it, or,
+for a header or cue string, where a value start follows after a space; see `label_occurrences`,
+which is the same test run on a string.
 
 Usage:
     python tools/field_labels.py data/gold_v2/batch_a_gold.jsonl --stats
     python tools/field_labels.py in.jsonl --out out.jsonl            # records with FIELD_LABEL added
     python tools/field_labels.py in.jsonl --tsv additions.tsv        # id<TAB>FIELD_LABEL<TAB>string
     python tools/field_labels.py data/gold2_v2/batch_g2a_gold.jsonl --in-place --log post_edits.jsonl
+    python tools/field_labels.py in.jsonl --new-only --tsv add.tsv   # only strings not yet in the record
     python tools/field_labels.py in.jsonl --any-value ...            # teacher mode, see below
 
 Teacher mode (`--any-value`): the teacher labels only some types, so a value that is
 unlabelled there may still be a real value. In that mode a closed-list label followed by
-any non-empty value is marked. Gold and the slices are annotated for every type and use the
+any non-empty value is marked, and a cue followed by a number-like token or an e-mail address
+counts as announcing a value. Gold and the slices are annotated for every type and use the
 default (the value must carry a label).
 
 Works on every jsonl format of the repo: `{text_input, output}` with `output` a dict of
@@ -92,6 +107,72 @@ FIELD = [
 LABELS: Dict[str, str] = {**{p: "field" for p in FIELD}, **{p: "ident" for p in IDENT}}
 MAX_WORDS = max(len(p.split()) for p in LABELS)
 
+# -- the widened forms (B45 b, c and the open set of a) ---------------------------------
+OPEN_MAX_WORDS = 4
+# Message-header labels (form b). Matched case-sensitively with a capital letter.
+HEADERS = ["Sendt per e-post til", "Sent by e-mail to", "Fra", "Frå", "From", "Til", "To", "Kopi",
+           "Cc", "CC", "Sendt", "Sent", "Emne", "Subject", "Dato", "Date"]
+# Cue words (form c): phrase -> the value types it may announce. The cue is matched without regard
+# to case, directly before the value, with only spaces or `nr.` / `no.` between.
+_ORG = {"ORG_NUMBER", "TAX_ID"}
+_NID = {"NATIONAL_ID"}
+_PHONE = {"PHONE"}
+_CUE_TYPES: Dict[str, Set[str]] = {}
+for _words, _types in [
+    (["organisasjonsnummer", "org.nr.", "org.nr", "orgnr", "org nr"], _ORG),
+    (["fødselsnummer", "fødselsnr", "fødselsnr.", "f.nr.", "f.nr", "personnummer", "fnr", "d-nummer",
+      "d-nr", "dnummer", "id-nummer"], _NID),
+    (["telefon", "telefonnummer", "tlf", "tlf.", "mobil", "mobilnummer", "mobiltelefon", "phone"], _PHONE),
+    (["faks", "fax"], {"FAX_NUMBER"}),
+    (["kontonummer", "kontonr", "kontonr.", "bankkonto"], {"BANK_ACCOUNT"}),
+    (["iban"], {"IBAN"}),
+    (["e-post", "epost", "e-postadresse", "email", "e-mail"], {"EMAIL"}),
+    (["saksnummer", "saknummer", "saksnr", "saksnr.", "sak nr.", "sak nr", "case number", "sak"], {"CASE_NUMBER"}),
+    (["adresse", "postadresse", "address"], {"ADDRESS"}),
+    (["postnummer"], {"POSTAL_CODE"}),
+    (["fødselsdato", "d.o.b"], {"DATE_OF_BIRTH"}),
+    (["førerkortnummer", "førerkortnr"], {"DRIVER_LICENSE"}),
+    (["passnummer", "passnr", "pass nr."], {"PASSPORT"}),
+    (["registreringsnummer", "reg.nr.", "reg.nr", "kjennemerke", "skiltnummer"], {"LICENSE_PLATE"}),
+    (["forsikringsnummer", "polisenummer", "skadenummer"], {"INSURANCE_NUMBER"}),
+    (["skattenummer", "skatte-id", "ligningsnummer"], {"TAX_ID"}),
+    (["hpr-nummer", "autorisasjonsnummer"], {"MEDICAL_LICENSE"}),
+    (["tjenestenummer"], {"MILITARY_ID"}),
+    (["visumnummer"], {"VISA_NUMBER"}),
+    (["id-kortnummer", "id-kort"], {"IDENTITY_CARD"}),
+    (["imei"], {"DEVICE_ID"}),
+    (["kortnummer", "kredittkort", "kredittkortnummer"], {"CREDIT_CARD"}),
+    (["ip-adresse"], {"IP_ADDRESS"}),
+    (["registrert med"], {"TAX_ID"}),
+    (["våpenkortnummer"], {"FIREARMS_LICENSE"}),
+    (["studentnummer"], {"STUDENT_ID"}),
+    (["brukernavn"], {"USERNAME"}),
+    (["passord"], {"PASSWORD"}),
+]:
+    for _w in _words:
+        _CUE_TYPES[_w] = _types
+_CUE_RE = re.compile(
+    r"(?<![\w@.-])(" + "|".join(re.escape(c) for c in sorted(_CUE_TYPES, key=len, reverse=True)) +
+    r")(?:[ \t]+(?:nr\.|no\.))?(?=[ \t]+\S)", re.IGNORECASE)
+_HEADER_RE = re.compile(r"(?<![\w@.-])(" + "|".join(re.escape(h) for h in sorted(HEADERS, key=len, reverse=True)) +
+                        r")(?=[ \t:])")
+_HEADER_NEXT = re.compile(r"(?:" + "|".join(re.escape(h) for h in HEADERS) + r")\b")
+_LABEL_COLON = re.compile(r"[A-ZÆØÅ][^\n:]{0,40}:")
+# Words that introduce a statement or a list, never a field (B45 "Not marked").
+_OPEN_DISCOURSE = {"oppsummering", "konklusjon", "sammendrag", "bakgrunn", "vurdering", "observert",
+                   "summary", "conclusion", "background", "inspeksjonen omfattet", "inspeksjon omfattet",
+                   "the inspection covered", "tiltak", "anbefaling", "anbefalinger", "merknad"}
+# Words that make a short phrase before a colon a clause, not a label.
+_OPEN_STOP = {"han", "hun", "de", "vi", "jeg", "du", "det", "den", "er", "var", "har", "hadde", "ble",
+              "blir", "sa", "sier", "skrev", "uttalte", "forklarte", "opplyste", "bekreftet", "ifølge",
+              "at", "som", "og", "men", "eller", "hvis", "i", "he", "she", "they", "we", "is", "was",
+              "has", "said", "wrote"}
+_OPEN_CHARS = re.compile(r"^[\w.\-/&' ]+$")
+_BOUNDARY_CHARS = ".!?;:)]»\"”'"
+_EMAIL_START = re.compile(r"[\w.+-]+@")
+_VALUE_START = re.compile(r"(?:\d|\+\d|\[|[A-ZÆØÅ]|[\w.+-]+@)")
+_CUE_VALUE_START = re.compile(r"(?:\d|\+\d|\[|[\w.+-]+@|[A-ZÆØÅ][\w/\-]*\d|[A-ZÆØÅ]{1,5} \d)")
+
 _LEAD = "(*•-–—\"'«[“"        # characters that may sit in front of a label word
 _VALUE_GAP = " \t"
 _PLACEHOLDER = re.compile(
@@ -102,10 +183,10 @@ _PLACEHOLDER = re.compile(
 _DIGITISH = re.compile(r"^[\dA-Za-z][\dA-Za-z.\-/*]*$")
 
 
-def _word_starts(text: str, end: int) -> List[int]:
-    """Start offsets of up to MAX_WORDS whitespace-separated words ending at `end`, nearest first."""
+def _word_starts(text: str, end: int, limit: int = MAX_WORDS) -> List[int]:
+    """Start offsets of up to `limit` whitespace-separated words ending at `end`, nearest first."""
     starts, i = [], end
-    while len(starts) < MAX_WORDS and i > 0:
+    while len(starts) < limit and i > 0:
         j = i
         while j > 0 and not text[j - 1].isspace():
             j -= 1
@@ -181,6 +262,103 @@ def _masked_empty_or_malformed(text: str, colon: int) -> Optional[str]:
     return None
 
 
+def _span_index(text: str, output: Dict[str, List[str]]):
+    """Where the labelled value spans stand: `{start: [(end, type)]}` and the set of end offsets."""
+    by_start: Dict[int, List[Tuple[int, str]]] = collections.defaultdict(list)
+    ends: Set[int] = set()
+    for etype, spans in output.items():
+        if etype == LABEL_TYPE:
+            continue
+        for sp in spans:
+            if not sp:
+                continue
+            i = text.find(sp)
+            while i >= 0:
+                by_start[i].append((i + len(sp), etype))
+                ends.add(i + len(sp))
+                i = text.find(sp, i + 1)
+    return by_start, ends
+
+
+def _value_complete(text: str, end: int) -> bool:
+    """True when a value ends the field: end of text, a line break, a closing punctuation mark,
+    or the start of the next label or header. `Oppsummering: Astrid Bjørklund har ...` is not."""
+    r = text[end:end + 80].lstrip(" \t")
+    if not r or r[0] in "\n)]":
+        return True
+    if r[0] in ",;" and re.match(r"[,;][ \t]*[a-zæøå][\wæøå.-]{0,20}[ \t]*:", r):
+        return True                       # `Kari Nordmann, tlf: 555 55 555`
+    if r[0] == "." and (len(r) == 1 or r[1] in " \n"):
+        return True
+    return bool(_LABEL_COLON.match(r) or _HEADER_NEXT.match(r))
+
+
+def _attached_value(text: str, v: Optional[int], by_start, complete: bool) -> bool:
+    """A labelled span starts at `v` (and, with `complete`, one of them ends the field)."""
+    if v is None or v not in by_start:
+        return False
+    return not complete or any(_value_complete(text, e) for e, _ in by_start[v])
+
+
+def _at_field_start(text: str, s: int, ends: Set[int]) -> bool:
+    """A label begins a field: start of text, a line, a sentence or bracket, or right after a value."""
+    k = s
+    while k > 0 and text[k - 1] in " \t":
+        k -= 1
+    if k == 0 or text[k - 1] == "\n" or text[k - 1] in _BOUNDARY_CHARS + "([«\"“-–—•*":
+        return True
+    return k < s and k in ends
+
+
+def _open_label_before(text: str, colon: int, ends: Set[int], by_start=None) -> Optional[Tuple[int, int, str]]:
+    """The longest short label of the open set that ends right before the colon at `colon`."""
+    end = colon
+    while end > 0 and text[end - 1] in " \t":
+        end -= 1
+    if end == 0 or not (text[end - 1].isalnum() or text[end - 1] == "."):
+        return None
+    for start in reversed(_word_starts(text, end, OPEN_MAX_WORDS)):
+        s = start
+        while s < end and (text[s] in _LEAD or text[s].isspace()):
+            s += 1
+        if s >= end or not text[s].isupper():
+            continue
+        phrase = text[s:end]
+        low = phrase.lower()
+        if any(w.endswith(".") and w not in ("nr.", "no.") for w in low.split()[:-1]):
+            continue                      # a sentence ends inside the phrase
+        if (not _OPEN_CHARS.match(phrase) or any(w in _OPEN_STOP for w in low.split())
+                or low in _OPEN_DISCOURSE or sum(c.isalpha() for c in phrase) < 2):
+            continue
+        if by_start is not None and any(t == "PERSON" for p in range(s, end)
+                                        for e2, t in by_start.get(p, []) if e2 <= end):
+            continue                      # a name before a colon is not a label
+        if _at_field_start(text, s, ends):
+            return s, end, low
+    return None
+
+
+def _line_label_before(text: str, nl: int) -> Optional[Tuple[int, int, str]]:
+    """The label that is a whole line ending at the line break `nl`: at most OPEN_MAX_WORDS words,
+    starting with a capital or a closed-list word, no sentence punctuation."""
+    ls = text.rfind("\n", 0, nl) + 1
+    s, e = ls, nl
+    while s < e and (text[s] in " \t" or text[s] in _LEAD):
+        s += 1
+    while e > s and text[e - 1] in " \t":
+        e -= 1
+    phrase = text[s:e]
+    if not phrase or len(phrase.split()) > OPEN_MAX_WORDS:
+        return None
+    low = " ".join(phrase.split()).lower()
+    if low in LABELS:
+        return s, e, low
+    if (text[s].isupper() and _OPEN_CHARS.match(phrase) and phrase[-1] not in ".!?,;"
+            and not any(w in _OPEN_STOP for w in low.split())):
+        return s, e, low
+    return None
+
+
 def find_labels(text: str, output: Dict[str, List[str]], any_value: bool = False
                 ) -> List[Tuple[int, int, str]]:
     """Return `(start, end, kind)` for each FIELD_LABEL in the document.
@@ -192,36 +370,78 @@ def find_labels(text: str, output: Dict[str, List[str]], any_value: bool = False
             not only one followed by a labelled span.
 
     Returns:
-        Sorted offsets; `kind` is `attached`, `any`, `empty`, `masked` or `malformed`.
+        Sorted offsets; `kind` is `attached`, `any`, `empty`, `masked` or `malformed` (form a,
+        closed list), `open` (form a, open set), `header` (form b) or `cue` (form c).
     """
-    starts: Set[int] = set()
-    for etype, spans in output.items():
-        if etype == LABEL_TYPE:
-            continue
-        for s in spans:
-            if not s:
-                continue
-            i = text.find(s)
-            while i >= 0:
-                starts.add(i)
-                i = text.find(s, i + 1)
+    by_start, ends = _span_index(text, output)
     found: List[Tuple[int, int, str]] = []
     for m in re.finditer(r":", text):
+        v = _value_start(text, m.start())
         lab = _label_before(text, m.start())
+        if lab is not None:
+            s, e, phrase = lab
+            kind = None
+            if v is not None and v in by_start:
+                kind = "attached"
+            elif LABELS[phrase] == "ident":
+                kind = _masked_empty_or_malformed(text, m.start())
+            if kind is None and any_value and v is not None:
+                kind = "any"
+            if kind:
+                found.append((s, e, kind))
+            continue
+        if _attached_value(text, v, by_start, complete=True):
+            lab = _open_label_before(text, m.start(), ends, by_start)
+            if lab is not None:
+                found.append((lab[0], lab[1], "open"))
+    for m in re.finditer(r"\n", text):             # a label that is a whole line, the value below
+        v = m.end()
+        while v < len(text) and text[v] in _VALUE_GAP:
+            v += 1
+        if v >= len(text) or text[v] == "\n":
+            continue
+        lab = _line_label_before(text, m.start())
         if lab is None:
             continue
-        s, e, phrase = lab
-        v = _value_start(text, m.start())
-        kind = None
-        if v is not None and v in starts:
-            kind = "attached"
-        elif LABELS[phrase] == "ident":
-            kind = _masked_empty_or_malformed(text, m.start())
-        if kind is None and any_value and v is not None:
-            kind = "any"
-        if kind:
-            found.append((s, e, kind))
-    return sorted(set(found))
+        if _attached_value(text, v, by_start, complete=True) or (
+                any_value and lab[2] in LABELS):
+            found.append((lab[0], lab[1], "open" if lab[2] not in LABELS else "attached"))
+    for m in _HEADER_RE.finditer(text):             # form (b)
+        s, e = m.span(1)
+        k = e
+        while k < len(text) and text[k] in _VALUE_GAP:
+            k += 1
+        if k < len(text) and text[k] == ":":
+            v = _value_start(text, k)
+            if v is not None and (m.group(1) not in ("To",) or v in by_start):
+                found.append((s, e, "header"))
+            continue
+        if k >= len(text) or text[k] == "\n" or not _at_field_start(text, s, ends):
+            continue
+        if _attached_value(text, k, by_start, complete=True) or (
+                (s == 0 or text[s - 1] == "\n") and _VALUE_START.match(text[k:k + 80])
+                and _value_complete(text, k + len(text[k:k + 80].split()[0]))):
+            found.append((s, e, "header"))
+    for m in _CUE_RE.finditer(text):                # form (c)
+        s, e = m.span()
+        v = e
+        while v < len(text) and text[v] in _VALUE_GAP:
+            v += 1
+        cue = m.group(1).lower()
+        types = _CUE_TYPES[cue]
+        ok = any(t in types for _, t in by_start.get(v, []))
+        if not ok and any_value and cue != "registrert med":
+            ok = bool(_EMAIL_START.match(text[v:v + 80])) or (
+                text[v:v + 40].split() and sum(c.isdigit() for c in text[v:v + 40].split()[0]) >= 6)
+        if ok:
+            found.append((s, e, "cue"))
+    # one entry per span (the first form that found it); a span inside a longer label is dropped
+    # (`ref` in `Deres ref`, `Til` in `Sendt per e-post til`)
+    by_span: Dict[Tuple[int, int], str] = {}
+    for fs, fe, kind in found:
+        by_span.setdefault((fs, fe), kind)
+    return sorted((fs, fe, kind) for (fs, fe), kind in by_span.items()
+                  if not any(o != (fs, fe) and o[0] <= fs and fe <= o[1] for o in by_span))
 
 
 def value_starts(text: str) -> Set[int]:
@@ -241,20 +461,48 @@ def add_field_labels(text: str, output: Dict[str, List[str]], any_value: bool = 
     return list(dict.fromkeys(text[s:e] for s, e, _ in find_labels(text, output, any_value)))
 
 
+_HEADER_SET = {h.lower() for h in HEADERS}
+
+
+def _cue_string(label: str) -> bool:
+    """True for a label string that can stand without a colon: a header word or a cue (with `nr.`)."""
+    low = " ".join(label.lower().split())
+    if low in _HEADER_SET and label[:1].isupper():
+        return True
+    base = re.sub(r"\s+(nr\.|no\.)$", "", low)
+    return base in _CUE_TYPES
+
+
 def label_occurrences(text: str, label: str) -> List[Tuple[int, int]]:
-    """Where a FIELD_LABEL string is marked: its occurrences followed by a colon or a line break.
+    """Where a FIELD_LABEL string is marked.
+
+    An occurrence is marked when a colon or a line break follows it, or, for a string that can
+    stand without a colon (a message-header word such as `Fra` or `Sendt per e-post til`, or a cue
+    word such as `telefon` or `organisasjonsnummer`), when a value start follows after spaces: a
+    digit, `+`, `[`, an e-mail address, a code such as `TOSLO-2010-12345` or `DK 45778`, and for a header or an address cue also a capital letter.
 
     The generic string-to-offset projection marks every occurrence of a string, which would also
     tag `Adresse` in `hans adresse er ukjent`. A label is not marked inside a longer word
     (`Org.nr.` in `Forg.nr.:`).
     """
     out = []
+    colonless = _cue_string(label)
+    header = label[:1].isupper() and " ".join(label.lower().split()) in _HEADER_SET
     for m in re.finditer(re.escape(label), text):
         a, b = m.span()
         if a > 0 and text[a - 1].isalnum():
             continue
         if re.match(r"[ \t]*(:|\n)", text[b:b + 12]):
             out.append((a, b))
+        elif colonless and b < len(text) and text[b] in " \t":
+            k = b
+            while k < len(text) and text[k] in " \t":
+                k += 1
+            rest = text[k:k + 80]
+            if _CUE_VALUE_START.match(rest) or (
+                    (header or " ".join(label.lower().split()) in ("adresse", "postadresse", "address"))
+                    and _VALUE_START.match(rest)):
+                out.append((a, b))
     return out
 
 
@@ -302,6 +550,23 @@ def iter_jsonl(paths: Iterable[str]):
                     yield p, json.loads(line)
 
 
+def _reason(kinds: List[str]) -> str:
+    """The log reason for a label string, from the forms that found it."""
+    ks = set(kinds)
+    parts = []
+    if ks & {"attached", "any"}:
+        parts.append("value is a labelled span" if "any" not in ks else "a value follows")
+    if ks & {"empty", "masked", "malformed"}:
+        parts.append("value is " + "/".join(sorted(ks & {"empty", "masked", "malformed"})))
+    if "open" in ks:
+        parts.append("open label before a colon or line break, value is a labelled span")
+    if "header" in ks:
+        parts.append("message-header label")
+    if "cue" in ks:
+        parts.append("cue in running text before a labelled value")
+    return " / ".join(parts)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paths", nargs="+")
@@ -313,6 +578,9 @@ def main() -> int:
     ap.add_argument("--log", help="with --in-place or --tsv: append one row per added label "
                                   "(file, id, type, op, old, new, rule, reason)")
     ap.add_argument("--any-value", action="store_true", help="teacher mode")
+    ap.add_argument("--new-only", action="store_true",
+                    help="keep the record's existing FIELD_LABEL strings (in their order) and add, log "
+                         "and write to --tsv only the strings that are not there yet")
     ap.add_argument("--stats", action="store_true")
     args = ap.parse_args()
     kinds: collections.Counter = collections.Counter()
@@ -333,19 +601,24 @@ def main() -> int:
             words[text[s:e]] += 1
             by_string[text[s:e]].append(kind)
         labelled += bool(by_string)
+        existing = list(parse_output(rec.get("output")).get(LABEL_TYPE, []))
+        if args.new_only:
+            fresh = [x for x in by_string if x not in existing]
+            labels = existing + fresh
+        else:
+            fresh, labels = list(by_string), list(by_string)
         new = dict(rec)
-        new["output"] = {**base, **({LABEL_TYPE: list(by_string)} if by_string else {})}
+        new["output"] = {**base, **({LABEL_TYPE: labels} if labels else {})}
         if out_fh:
             out_fh.write(json.dumps(new, ensure_ascii=False) + "\n")
         if args.in_place:
             rewritten[path].append(new)
-        for string, ks in by_string.items():
+        for string in fresh:
+            ks = by_string[string]
             if tsv_fh:
                 tsv_fh.write(f"{rec['id']}\t{LABEL_TYPE}\t{string}\n")
             if log_fh:
-                reason = ("value is a labelled span" if set(ks) == {"attached"} else
-                          "value is " + "/".join(sorted(set(ks) - {"attached"})) +
-                          (" (and labelled elsewhere)" if "attached" in ks else ""))
+                reason = _reason(ks)
                 log_fh.write(json.dumps({"file": path, "id": rec["id"], "type": LABEL_TYPE, "op": "add",
                                          "old": None, "new": string, "rule": "B45",
                                          "reason": f"{reason}; {len(ks)} occurrence(s)"},

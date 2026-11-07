@@ -8,6 +8,8 @@ This is the single authoritative annotation specification for the PII/sensitive-
 
 **Ruling of 2026-10-30.** The field label in front of a value is now its own non-PII type, FIELD_LABEL (B45). It adds spans and leaves every value span unchanged. It was applied to `data/gold_v2/` and `data/slice_v2/` through `data/v2_additions/zzz_field_label_2026-10-30.tsv` and the mirror logs `post_edits_2026-10-30.jsonl`, and to `data/gold2_v2/` and `data/slice2_v2/` by in-place logged post-edits (`tools/field_labels.py --in-place --log`). The 59-type headline excludes it.
 
+**Ruling of 2026-11-07.** Two changes. B45 is widened: any word or phrase that announces a value is FIELD_LABEL, which adds the message-header labels (`Fra`, `Til`, `Emne`, ...) and a cue in running text that names the value's kind (`organisasjonsnummer 898358356`), and no longer limits the label before a colon to a closed word list. A new rule, B46, says a later mention of a labelled FINANCIAL fact spans the words that state it. B45 was re-applied to `data/gold_v2/`, `data/gold2_v2/`, `data/slice_v2/` and `data/slice2_v2/` as added labels only (`data/v2_additions/zzzz_field_label_widened_2026-11-07.tsv` and the logs `post_edits_2026-11-07.jsonl` in each set; `tools/field_labels.py --new-only`). B46 is not applied to the annotated sets, because finding a restatement is not mechanical; it applies from the next annotation pass and to generated documents.
+
 All counts in this document were computed directly against `/home/coder/llm_finetune/data/combined_data.jsonl` and the evidence files under `scratchpad/evidence/`, except where a figure has been corrected below against the owner's own verification pass.
 
 ---
@@ -447,42 +449,96 @@ fagforeininga` are union activity. In Norway an unlawful strike is a breach of l
 decided by Arbeidsretten, not a criminal offence, so B34's "an act the text itself calls
 illegal" does not reach it. The whole clause is TRADE_UNION.
 
-**B45 — The field label that announces a value is FIELD_LABEL, a non-PII type** (decided
-2026-10-30). In `Fødselsnummer: 120378-12345` the value is NATIONAL_ID and the word in front of it
-is a field label. The label is marked on its own, as `FIELD_LABEL`, so a model learns to tell the
-two apart. FIELD_LABEL is **not one of the 59 types** and is **not personal data**: a product
-never redacts it. It is a learned context signal, like the context words of a rule-based
-detector, and it is kept out of the 59-type headline score and reported as its own row.
+**B45 — Any word or phrase that announces a value is FIELD_LABEL, a non-PII type** (decided
+2026-10-30, widened 2026-11-07). In `Fødselsnummer: 120378-12345` the value is NATIONAL_ID and the
+word in front of it is a field label. The label is marked on its own, as `FIELD_LABEL`, so a model
+learns to tell the two apart. FIELD_LABEL is **not one of the 59 types** and is **not personal
+data**: a product never redacts it. It is a learned context signal, like the context words of a
+rule-based detector, and it is kept out of the 59-type headline score and reported as its own row.
+
+A label takes one of three forms. The first version of the rule knew only a closed word list in
+form (a); the label before a colon is now an open set, and (b) and (c) are new.
+
+- **(a) A label before a colon or a line break, from an open set.** Any short label (at most four
+  words, starting with a capital letter or a known label word) that stands at the start of a field,
+  directly before a colon or a line break, and in front of a value. The identifier and contact
+  labels of the old list keep their special case: they are marked even when the value is masked,
+  empty or malformed. Examples: `Telefon: 97512483`, `Postnummer: 5020`, `Mottatt: 17.10.2024
+  14:35`, `Vår ref: 2024-10-27-0042`, `Kontaktperson hos Mattilsynet: Kari Nordmann`,
+  `Våpenrelaterte hendelser: Anmeldt for ulovlig våpenbesittelse i 2021`, and a label alone on a
+  line with the value on the next. The open set is bounded by the value: the label must announce a
+  value that is itself a labelled span (or, for the identifier labels, a masked, empty or malformed
+  one), and that value must end the field. A word that introduces a statement or a list is not a
+  label (`Oppsummering: Berg har ...`, `Inspeksjonen omfattet: ...`, `Vi har observert:`), and a
+  person's name in front of a colon is not a label (`Thomas Hansen: 050590-34567`).
+- **(b) A message-header label.** The closed list `Fra` / `Frå` / `From`, `Til` / `To`, `Kopi` /
+  `Cc`, `Sendt` / `Sent`, `Emne` / `Subject`, `Sendt per e-post til` / `Sent by e-mail to`, and
+  `Dato` / `Date` when a value follows. A header label is marked with or without a colon:
+  `Fra: Lars Olsen`, `Fra Lars Olsen Til Kari Nilsen`, `Emne: Betalingsavtale`, `Sendt per e-post
+  til lars@x.no`, `Dato 27.10.2024`. Without a colon the value must be a labelled span that ends
+  the header field. The word in running text (`Fra Oslo til Bergen`, `Til slutt`) is not a header.
+- **(c) A cue in running text directly before a value**, when the cue names the value's kind:
+  `organisasjonsnummer 898358356`, `registrert med 967037354 MVA`, `fødselsnummer 01019912345`,
+  `telefon 912 34 567`, `kontonummer 1234.56.78901`, `e-post lars@x.no`, `sak nr. 2018-12345`.
+  The cue is from a closed list of kind words (the identifier and contact words of the old list,
+  plus `registrert med` before a tax identifier), only spaces or `nr.` / `no.` stand between the
+  cue and the value, and the value is a labelled span of a type the cue names (`telefon` before a
+  PHONE, not before a name). The span is the cue with its `nr.` / `no.` (`sak nr.`, `tlf. nr.`),
+  without the value. A cue that does not name a kind is not a label (`oppga`, `identifisert med`),
+  and neither is a cue followed by something else than its value.
+
+Rules that hold for all three forms:
 - **The span is the label text without the colon**, in the case the document uses it:
-  `Fødselsnummer`, `E-post`, `Tlf.`, `Saksnummer`, `Org.nr.`, `Navn på varsler`, `Deres ref`.
-  A bracket, bullet or quote in front of the label is not part of it: `(fødselsnummer: ...)` gives
-  `fødselsnummer`.
-- **Marked when the label names the field of a value** that stands after its colon, on the same
-  line or on the line directly below, and that value is a labelled span: `Telefon: 97512483`,
-  `Postnummer: 5020`, `Mottatt: 17.10.2024 14:35`, `Vår ref: 2024-10-27-0042`.
-- **Also marked when the value is masked, empty or malformed**, for an identifier or contact
-  label: `Fødselsnummer: [sladdet]`, `Fødselsnummer: 4114 5323`, `Deres ref: -`, `Deres ref:
-  (None provided)`. The value keeps whatever PII type this document would give it (B41: a
-  placeholder under a case-number label is CASE_NUMBER); the label is marked either way.
+  `Fødselsnummer`, `E-post`, `Tlf.`, `Saksnummer`, `Org.nr.`, `Navn på varsler`, `Deres ref`,
+  `Fra`, `organisasjonsnummer`. A bracket, bullet or quote in front of the label is not part of
+  it: `(fødselsnummer: ...)` gives `fødselsnummer`.
+- **The value span is unchanged**: it is the value only, never its label (the existing rule).
+  FIELD_LABEL only adds spans. The value keeps whatever PII type this document would give it
+  (B41: a placeholder under a case-number label is CASE_NUMBER); the label is marked either way.
+  `Fødselsnummer: [sladdet]`, `Fødselsnummer: 4114 5323` and `Deres ref: -` are labelled in form (a).
 - **Not marked:** a word that introduces a statement or a list rather than a value
   (`Oppsummering:`, `Konklusjon:`, `Vi har observert:`, `Mattilsynet vurderer det slik:`,
   `Inspeksjonen omfattet:`); a label whose value is a deliberately untagged identifier
   (`Referanse:`, `journalnummer:`, B20); a table header (out of scope for now); the same word in
-  running prose without a colon (`hans adresse er ukjent`).
-- **The value span is unchanged**: it is the value only, never its label (the existing rule).
-  FIELD_LABEL only adds spans.
+  running prose with no value after it (`hans adresse er ukjent`).
 - **One generic type, not one per PII type.** The value next to the label carries the PII type.
-- **Nesting.** A label inside a longer label is not a second tag: `ref` inside `Deres ref` is
-  part of the longer label. The label strings of one document are distinct strings, like every
-  other type; a string is marked wherever it stands in front of a colon or a line break.
-- Marked by `tools/field_labels.py` from a closed list of field words (the identifier label table
-  and the labels that stand before a labelled value in gold, the slices and the teacher corpus),
-  then read by hand. The list is the tool's `IDENT` and `FIELD` tables.
+- **Nesting.** A label inside a longer label is not a second tag: `ref` inside `Deres ref`, and
+  `til` inside `Sendt per e-post til`, are part of the longer label. The label strings of one
+  document are distinct strings, like every other type; the tagger projection marks a string
+  wherever a colon or line break follows it, or, for a header or cue string, wherever a value
+  start follows after a space.
+- Marked by `tools/field_labels.py` (the closed lists are its `IDENT`, `FIELD`, `HEADERS` and
+  `_CUE_TYPES` tables, the open set its short-label test), then read by hand.
 
 Examples: `Navn: Lars Kristian Olsen` → FIELD_LABEL `Navn`, PERSON `Lars Kristian Olsen`.
 `Org.nr.: 987654321` → FIELD_LABEL `Org.nr.`, ORG_NUMBER `987654321`. `Fødselsnummer: 120378XXXXX` →
 FIELD_LABEL `Fødselsnummer`, NATIONAL_ID `120378XXXXX`. `Deres ref: -` → FIELD_LABEL `Deres ref`, no
-value span. `Hun oppga sin adresse` → nothing (no colon, no value).
+value span. `Fra: Lars Olsen` → FIELD_LABEL `Fra`, PERSON `Lars Olsen`. `Selskapet har
+organisasjonsnummer 898358356` → FIELD_LABEL `organisasjonsnummer`, ORG_NUMBER `898358356`.
+`registrert med 967037354 MVA` → FIELD_LABEL `registrert med`, TAX_ID `967037354 MVA` (B43).
+`Ring på telefon 912 34 567` → FIELD_LABEL `telefon`, PHONE `912 34 567`. `Hun oppga sin
+adresse` → nothing (no value). `Oppsummering: Berg har gjeld` → no FIELD_LABEL.
+
+**B46 — A later mention of a labelled FINANCIAL fact spans the words that state it** (decided
+2026-11-07). When a document has stated a financial fact and labelled it (`gjeld på 700 000 NOK`,
+`utlegg i lønnen`), a later mention of the same fact still reveals it, and so it is tagged FINANCIAL
+as well. The span is the words that state the fact in that sentence, not the bare noun and not the
+sentence: `betalingsavtale for skulda`, `skulda er betalt`, `Betalingsavtale`, `Utlegget`. The
+span follows B1 (it starts at the fact, not at its subject or a linking verb that only connects) and
+B9 (no trailing punctuation), and it is its own span next to the first (B6: a restatement is its
+own span).
+- **Carries the fact**: `Betalingsavtale ble inngått i mai.` → FINANCIAL `Betalingsavtale`, and
+  `Utlegget ble gjennomført.` → `Utlegget`. A word alone counts when it is the fact (`Utlegget`,
+  `Betalingsavtale`), because the redacted first mention would otherwise leave the second readable.
+- **Takes its predicate**: `Skulda er betalt.` → `skulda er betalt`, `det ble inngått
+  betalingsavtale for skulda` → `betalingsavtale for skulda`. The words that state what happened
+  to the fact are part of the span, because the predicate is what the sentence discloses
+  (`betalt`, `avskrevet`, `under inndriving`).
+- **Not a restatement:** a generic mention that states no fact of this person (`å skjule gjeld er
+  et alvorlig lovbrudd`, `kravet til skikkethet`), the same word inside an earlier labelled span
+  (nothing to add), or a word that refers to another type of fact.
+- Not mechanical: a restatement is found by reading, not by a word list, so it is not applied by
+  `tools/field_labels.py`.
 
 **B31 — A same-sex relationship is SEXUAL_ORIENTATION when the text states it** (narrowed
 2026-10-10 by the owner). GDPR Art. 9 covers "sex life *or* sexual orientation", so a pairing the
