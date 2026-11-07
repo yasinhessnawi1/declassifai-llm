@@ -540,6 +540,25 @@ own span).
 - Not mechanical: a restatement is found by reading, not by a word list, so it is not applied by
   `tools/field_labels.py`.
 
+**B47 — A consequence carries the fact** (decided 2026-11-07). A step that exists only because of
+a sensitive fact reveals that fact when the fact itself is redacted, so it is tagged with the fact's
+type. A reader who sees `krav om tvangssal av bilen` after a blacked-out debt knows there is an
+unpaid debt, and can often work out the amount. The span is the words that state the step, by the
+same boundary rules as the type (B1, B9); it is its own span next to the fact (B6).
+- **FINANCIAL**: `krav om tvangssal av bilen`, `utlegg i lønnen`, `lønnstrekk`, `inkassovarsel`,
+  `betalingsavtale`, `tvangsauksjon`, `gjeldsordning`.
+- **CRIMINAL**: `soning`, `prøveløslatelse`, `besøksforbud`, `pågripelsen`, `erkjente ikke straffskyld`,
+  `varetektsfengslet`, `samfunnsstraff`.
+- **HEALTH**: a sick-leave period tied to the person (`sykmeldt i 12 uker`), `arbeidsavklaringspenger`,
+  `innleggelsen`, `rehabiliteringsoppholdet`; DISABILITY, IMMIGRATION_STATUS and the other tier C
+  types the same way (`hjelpestønad`, `utvisningsvedtaket`).
+- **Negated or conditional mentions of a labelled fact** are tagged too when they still point at it
+  (`depositumet er ikke innbetalt`, `dersom skulda ikke blir betalt`): the fact is readable from them.
+- **Only steps specific to the fact.** Generic case words are never tagged (`saken`, `vedtaket`,
+  `behandlingen`, `klagen`, `møtet`), nor a step any case could have. When in doubt, ask: would a
+  reader of the redacted document learn the sensitive fact from this words alone? If not, leave it.
+- Not mechanical; found by reading.
+
 **B31 — A same-sex relationship is SEXUAL_ORIENTATION when the text states it** (narrowed
 2026-10-10 by the owner). GDPR Art. 9 covers "sex life *or* sexual orientation", so a pairing the
 text itself shows to be same-sex discloses orientation without a label: a male subject's
