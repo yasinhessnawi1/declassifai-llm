@@ -359,7 +359,7 @@ def _line_label_before(text: str, nl: int) -> Optional[Tuple[int, int, str]]:
     return None
 
 
-_CLOSING_RE = re.compile(r"(?i)(?:med\s+)?(?:vennleg|vennlig|venlig|beste)?\s*(?:hilsen|helsing|helsning)|mvh|vh|best regards|kind regards|regards|sincerely|yours sincerely|thanks|takk|cheers")
+_CLOSING_RE = re.compile(r"(?i)(?:med\s+)?(?:vennleg|venleg|vennlig|venlig|beste)?\s*(?:hilsen|helsing|helsning)|mvh|vh|best regards|kind regards|regards|sincerely|yours sincerely|thanks|takk|cheers")
 
 
 def find_labels(text: str, output: Dict[str, List[str]], any_value: bool = False
