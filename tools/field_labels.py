@@ -359,6 +359,9 @@ def _line_label_before(text: str, nl: int) -> Optional[Tuple[int, int, str]]:
     return None
 
 
+_CLOSING_RE = re.compile(r"(?i)(?:med\s+)?(?:vennleg|vennlig|venlig|beste)?\s*(?:hilsen|helsing|helsning)|mvh|vh|best regards|kind regards|regards|sincerely|yours sincerely|thanks|takk|cheers")
+
+
 def find_labels(text: str, output: Dict[str, List[str]], any_value: bool = False
                 ) -> List[Tuple[int, int, str]]:
     """Return `(start, end, kind)` for each FIELD_LABEL in the document.
@@ -436,8 +439,9 @@ def find_labels(text: str, output: Dict[str, List[str]], any_value: bool = False
         if ok:
             found.append((s, e, "cue"))
     # a person's name is never a label (a speaker tag `Ida Iversen: ...` in a chat or transcript)
-    names = {n for n in (output or {}).get("PERSON", []) if isinstance(n, str)}
-    found = [f for f in found if text[f[0]:f[1]] not in names]
+    # nor is a labelled value itself (a title line above a name), nor a letter's closing formula
+    names = {n for t, vs in (output or {}).items() if t != "FIELD_LABEL" for n in vs if isinstance(n, str)}
+    found = [f for f in found if text[f[0]:f[1]] not in names and not _CLOSING_RE.fullmatch(text[f[0]:f[1]].strip())]
     # one entry per span (the first form that found it); a span inside a longer label is dropped
     # (`ref` in `Deres ref`, `Til` in `Sendt per e-post til`)
     by_span: Dict[Tuple[int, int], str] = {}
