@@ -270,9 +270,46 @@ READERS = {
 }
 
 LANG_SHARE = [("nb", 0.68), ("nn", 0.17), ("en", 0.15)]
-LENGTHS = [("tiny", (40, 120)), ("short", (120, 300)), ("medium", (300, 650)), ("long", (650, 1300))]
+LENGTHS = [("tiny", (50, 140)), ("short", (120, 300)), ("medium", (300, 650)), ("long", (650, 1300))]
 NOISE = ["none", "low", "persona rate", "persona rate", "high (typos, særskriving, a sentence that changes direction)"]
 COMMON_WORD_NAMES = {"Liv", "Per", "Sol", "Bjørn", "Ask", "Eik", "Stein", "Siv", "Frode", "Tone", "Ugle"}
+ROLE_TITLES = {
+    "case_officer": {"nb": "saksbehandler", "nn": "sakshandsamar", "en": "case officer"},
+    "caseworker": {"nb": "barnevernskonsulent", "nn": "barnevernskonsulent", "en": "child welfare officer"},
+    "middle_manager": {"nb": "avdelingsleder", "nn": "avdelingsleiar", "en": "department manager"},
+    "developer": {"nb": "utvikler", "nn": "utviklar", "en": "developer"},
+    "founder": {"nb": "daglig leder", "nn": "dagleg leiar", "en": "CEO"},
+    "hr_adviser": {"nb": "HR-rådgiver", "nn": "HR-rådgjevar", "en": "HR adviser"},
+    "nurse": {"nb": "sykepleier", "nn": "sjukepleiar", "en": "nurse"},
+    "gp": {"nb": "fastlege", "nn": "fastlege", "en": "GP"},
+    "doctor": {"nb": "overlege", "nn": "overlege", "en": "consultant physician"},
+    "psychologist": {"nb": "psykologspesialist", "nn": "psykologspesialist", "en": "clinical psychologist"},
+    "teacher": {"nb": "kontaktlærer", "nn": "kontaktlærar", "en": "form teacher"},
+    "kindergarten_teacher": {"nb": "pedagogisk leder", "nn": "pedagogisk leiar", "en": "head of unit"},
+    "officer": {"nb": "politibetjent", "nn": "politibetjent", "en": "police officer"},
+    "guard": {"nb": "vekter", "nn": "vektar", "en": "security officer"},
+    "judge": {"nb": "tingrettsdommer", "nn": "tingrettsdommar", "en": "district court judge"},
+    "lawyer": {"nb": "advokat", "nn": "advokat", "en": "lawyer"},
+    "inspector": {"nb": "seniorinspektør", "nn": "seniorinspektør", "en": "senior inspector"},
+    "vet": {"nb": "veterinær", "nn": "veterinær", "en": "veterinarian"},
+    "adviser": {"nb": "studieveileder", "nn": "studierettleiar", "en": "student adviser"},
+    "bank_adviser": {"nb": "rådgiver i antihvitvasking", "nn": "rådgjevar i antikvitvasking", "en": "AML adviser"},
+    "collector": {"nb": "inkassosaksbehandler", "nn": "inkassosakshandsamar", "en": "collections officer"},
+    "accountant": {"nb": "autorisert regnskapsfører", "nn": "autorisert rekneskapsførar", "en": "chartered accountant"},
+    "claims_handler": {"nb": "skadebehandler", "nn": "skadehandsamar", "en": "claims handler"},
+    "landlord": {}, "board_member": {"nb": "styreleder", "nn": "styreleiar", "en": "chair of the board"},
+    "officer_mil": {"nb": "personelloffiser", "nn": "personelloffiser", "en": "personnel officer"},
+    "support_agent": {"nb": "kundebehandler", "nn": "kundehandsamar", "en": "customer service adviser"},
+    "union_rep": {"nb": "forbundssekretær", "nn": "forbundssekretær", "en": "union officer"},
+    "parish_clerk": {"nb": "kirkeverge", "nn": "kyrkjeverje", "en": "parish administrator"},
+    "dealer": {"nb": "selger", "nn": "seljar", "en": "salesman"},
+}
+AGENCY_DOMAINS = {"welfare": ["nav.no"], "immigration": ["udi.no"], "police_justice": ["politiet.no", "domstol.no"], "health": ["helse-bergen.no", "ahus.no", "legesenter.no"],
+                  "school": ["skole.no", "uio.no", "ntnu.no"], "finance": ["skatteetaten.no", "banken.no"], "military": ["mil.no"], "employment": ["firma.no"],
+                  "private_business": ["firma.no"], "housing": ["advokatfirma.no"], "church_civic": ["kirken.no"], "any": ["firma.no"]}
+REF_TYPES = {"citizen_email", "nav_vedtak", "udi_letter", "barnevern_report", "police_report", "court_judgment", "gp_note", "discharge_summary",
+             "dismissal_letter", "inspection_report", "vet_record", "student_record", "bank_letter", "debt_collection", "tax_letter",
+             "insurance_claim", "military_clearance", "it_ticket", "gdpr_request", "estate_letter", "firearms_application", "genetic_counselling"}
 HARD_CASES = [
     "a name in a quoted reply header (Fra: … Sendt: … Til: …)", "a phone number written with spaces",
     "a birth date written in words", "a value inside a table cell", "a name that is also a common word or place (Liv, Per, Sol, Berg, Strand)",
@@ -634,7 +671,7 @@ def main():
         elif dt["key"] in ("estate_letter",):
             subj = subject_for(rng, names, ddate, "elderly")
         else:
-            allowed = YOUNG_OK.get(dt["key"], ["young", "adult", "elderly"])
+            allowed = YOUNG_OK.get(dt["key"], ["young", "adult"] if dt["sector"] == "employment" else ["young", "adult", "elderly"])
             w = {"child": 8, "teen": 8, "young": 20, "adult": 48, "elderly": 16}
             subj = subject_for(rng, names, ddate, rng.choices(allowed, [w[a] for a in allowed])[0])
         cast = [subj]
@@ -652,7 +689,7 @@ def main():
         if rng.random() < 0.7:
             org_owner = rng.choice(cast)
             org = rng.choice([f"{org_owner['last']} {rng.choice(ORG_WORDS)} AS", f"{rng.choice(PLACES)[1]} {rng.choice(ORG_WORDS)} AS",
-                              f"{rng.choice(ORG_WORDS)}huset {org_owner['last']} AS", f"{org_owner['first'].split()[0]}s {rng.choice(ORG_WORDS)} ENK"])
+                              f"{rng.choice(ORG_WORDS)}huset {org_owner['last']} AS"])
         relatives = []
         if subj["age_group"] in ("child", "teen"):
             for _ in range(2):
@@ -671,7 +708,7 @@ def main():
         ctx = {"lang": lang, "subject": subj, "date": ddate, "cast": cast, "org": org, "relatives": list(relatives), "new_relatives": []}
 
         # Types: from the document type's weights, boosted toward types the set has seen least.
-        k = {"tiny": rng.randint(3, 5), "short": rng.randint(4, 8), "medium": rng.randint(6, 11), "long": rng.randint(8, 15)}[band]
+        k = {"tiny": rng.randint(2, 4), "short": rng.randint(3, 6), "medium": rng.randint(5, 9), "long": rng.randint(7, 13)}[band]
         pool = dict(dt["types"])
         for t in TIER_A + CLAUSE_TYPES + ["GENDER", "NATIONALITY", "AGE", "LOCATION", "ADDRESS", "POSTAL_CODE", "ORGANIZATION", "PERSON", "DATE_TIME"]:
             if coverage[t] < 3 and t in pool:
@@ -684,7 +721,8 @@ def main():
         if "PERSON" not in chosen:
             chosen.insert(0, "PERSON")
         # A type no document type lists often (a fax line, a gender field) still turns up a few times.
-        rare = [t for t in UNIVERSAL if coverage[t] < 4 and t not in chosen]
+        formal = dt["key"] in REF_TYPES or re.search(r"form|table|letter", structure)
+        rare = [t for t in UNIVERSAL if coverage[t] < 4 and t not in chosen and (formal or t not in ("FAX_NUMBER", "GENDER", "IDENTITY_CARD", "ORG_NUMBER"))]
         if rare and rng.random() < 0.5:
             chosen.append(rng.choice(rare))
         if "ADDRESS" in chosen:
@@ -709,7 +747,8 @@ def main():
                     if rng.random() < 0.45:
                         add("PERSON", p["first"].split()[0].split("-")[0], f"first name of {p['full']}")
                     if rng.random() < 0.2:
-                        add("PERSON", p["last"], f"surname alone, with a title, of {p['full']}")
+                        hon = (("Ms" if p["sex"] == "F" else "Mr") if lang == "en" else ("fru" if p["sex"] == "F" else "herr")) if rng.random() < 0.7 else ("Dr." if lang != "en" else "Dr")
+                        add("PERSON", f"{hon} {p['last']}", f"honorific and surname of {p['full']} (B21); a bare surname is never labelled, so do not write it alone")
             elif t in ("ADDRESS", "POSTAL_CODE", "LOCATION"):
                 if t != "ADDRESS" and any(x["type"] == "ADDRESS" for x in values):
                     continue
@@ -731,7 +770,8 @@ def main():
                     d = ddate - timedelta(days=rng.randrange(0, 200))
                     v = fmt_date(rng, d, lang, rng.choice(["any", "any", "short"]))
                     if rng.random() < 0.3 and not re.match(r"\d{4}-", v):
-                        v += rng.choice([" kl. 14.30", " kl. 08:15", " 21:47", ", kl. 1030"]) if lang != "en" else rng.choice([" at 14:30", " 9.15 am"])
+                        h, mi = rng.randint(6, 23), rng.choice([0, 5, 10, 15, 20, 30, 40, 45, 50, rng.randint(0, 59)])
+                        v += rng.choice([f" kl. {h:02d}.{mi:02d}", f" kl. {h:02d}:{mi:02d}", f" {h:02d}:{mi:02d}", f", kl. {h:02d}{mi:02d}"]) if lang != "en" else rng.choice([f" at {h:02d}:{mi:02d}", f" {h % 12 or 12}.{mi:02d} {'am' if h < 12 else 'pm'}"])
                     add("DATE_TIME", v)
             elif t in CLAUSE_TYPES:
                 cands = [e for e in bank.get(t, []) if e.get("lang") == lang and not e.get("_used")
@@ -762,6 +802,31 @@ def main():
                     v2 = make_value(rng, t, ctx)
                     o2 = ctx.get("owner")
                     add(t, v2, f"belongs to {o2['full']}" if o2 else "")
+        # Document furniture: the document's own date, the author and the signature, the reference, timestamps.
+        mon = (MONTHS_EN if lang == "en" else MONTHS_NB)
+        if dt["key"] not in ("cv", "sms_thread", "membership_list"):
+            add("DATE_TIME", fmt_date(rng, ddate, lang), "the document's own date (letterhead, header or the first line)")
+        threads = re.search(r"thread|(\d)[–-](\d) messages|(\d) messages", structure)
+        if threads or dt["key"] in ("chat_log", "sms_thread", "it_ticket", "police_report", "interview_transcript", "case_note", "biometric_access"):
+            for _ in range(rng.randint(2, 5)):
+                h, mi = rng.randint(6, 23), rng.randint(0, 59)
+                d = ddate - timedelta(days=rng.randrange(0, 20))
+                form = rng.choice([f"{h:02d}:{mi:02d}", f"kl. {h:02d}.{mi:02d}" if lang != "en" else f"{h:02d}:{mi:02d}",
+                                   f"{d.day}. {mon[d.month - 1]} {d.year} {h:02d}:{mi:02d}" if lang != "en" else f"{d.day} {mon[d.month - 1]} {d.year} {h:02d}:{mi:02d}",
+                                   f"{d.day:02d}.{d.month:02d}.{d.year} {h:02d}:{mi:02d}"])
+                add("DATE_TIME", form, "a timestamp (message header, log line or entry time)")
+        if author not in AUTHOR_IS_SUBJECT and not author.startswith("citizen"):
+            a = names.person(rng.choice("FM"), locale="no_NO")
+            cast.append(a)
+            title = ROLE_TITLES.get(author, {}).get(lang if lang in ("nb", "nn", "en") else "nb")
+            add("PERSON", a["full"], "the author, who signs the document")
+            if title:
+                add("EMPLOYMENT", title, f"the author's title, next to the name (B12)")
+            if rng.random() < 0.6 and dt["sector"] not in ("family_child",):
+                ctx["owner"] = a
+                add("PHONE" if rng.random() < 0.5 else "EMAIL", make_value(rng, "PHONE", ctx) if rng.random() < 0.5 else fold(f"{a['first'].split()[0].lower()}.{a['last'].lower()}@{rng.choice(AGENCY_DOMAINS.get(dt['sector'], ['firma.no']))}"), f"the author's contact in the signature, belongs to {a['full']}")
+        if dt["key"] in REF_TYPES and not any(v["type"] == "CASE_NUMBER" for v in values):
+            add("CASE_NUMBER", ids.case_number(rng, max_year=ddate.year), "the document's reference: Vår ref., Saksnr. or Sak")
         # Names used inside clauses must be PERSON values too.
         for p in cast:
             if any(p["full"] in v["text"] for v in values if v["type"] != "PERSON") and not any(v["text"] == p["full"] and v["type"] == "PERSON" for v in values):
@@ -805,7 +870,13 @@ def main():
                 ok = sum(1 for v in values if v["type"] == "DATE_TIME") >= 2
             if ok:
                 hard.append(h)
-        noise = rng.choice(NOISE)
+        rate = PERSONAS[author].split("Error rate:")[-1].strip().lower()
+        if rate.startswith(("none", "almost none")):
+            noise = rng.choice(["none", "none", "low (one slip at most)"])
+        elif rate.startswith("low"):
+            noise = rng.choice(["low", "persona rate"])
+        else:
+            noise = rng.choice(["persona rate", "persona rate", "high (typos, særskriving, a sentence that changes direction)"])
         if "OCR" in structure:
             noise = "OCR noise in the prose only (rn read as m, 0 as O, broken lines); the values stay exact"
         spec = {
