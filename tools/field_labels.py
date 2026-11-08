@@ -119,11 +119,11 @@ _NID = {"NATIONAL_ID"}
 _PHONE = {"PHONE"}
 _CUE_TYPES: Dict[str, Set[str]] = {}
 for _words, _types in [
-    (["organisasjonsnummer", "org.nr.", "org.nr", "orgnr", "org nr"], _ORG),
+    (["organisasjonsnummer", "org.nr.", "org.nr", "orgnr", "org nr", "org. no.", "org. nr.", "org no"], _ORG),
     (["fødselsnummer", "fødselsnr", "fødselsnr.", "f.nr.", "f.nr", "personnummer", "fnr", "d-nummer",
       "d-nr", "dnummer", "id-nummer"], _NID),
     (["telefon", "telefonnummer", "tlf", "tlf.", "mobil", "mobilnummer", "mobiltelefon", "phone"], _PHONE),
-    (["faks", "fax"], {"FAX_NUMBER"}),
+    (["faks", "fax", "telefaks", "telefax"], {"FAX_NUMBER"}),
     (["kontonummer", "kontonr", "kontonr.", "bankkonto"], {"BANK_ACCOUNT"}),
     (["iban"], {"IBAN"}),
     (["e-post", "epost", "e-postadresse", "email", "e-mail"], {"EMAIL"}),
