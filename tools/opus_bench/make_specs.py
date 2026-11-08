@@ -698,6 +698,7 @@ def main():
     ap.add_argument("--seed", type=int, default=2611)
     ap.add_argument("--replan", default="", help="comma-separated doc ids to replan in --existing, keeping type, structure, author and language")
     ap.add_argument("--existing", default="")
+    ap.add_argument("--extend", default="", help="json list of {key, lang, band, force:[types]}: new documents appended to --existing")
     ap.add_argument("--training", default="/home/coder/llm_finetune/data/processed_d2_5/train.jsonl")
     args = ap.parse_args()
     rng = random.Random(args.seed)
@@ -731,6 +732,20 @@ def main():
                 forced[x["doc_id"]] = (title_key[x["type"]], x["structure"], ak, x["language"][:2])
         rng = random.Random(args.seed + 977)
         names.rng = rng
+    extend = json.load(open(args.extend, encoding="utf-8")) if args.extend else []
+    if extend:
+        kept_text = "\n".join(v["text"] for x in existing for v in x["values"])
+        for x in existing:
+            for v in x["values"]:
+                if v["type"] == "PERSON":
+                    names.used.add(v["text"])
+        for t in bank:
+            for e in bank[t]:
+                stem = e["text"].split("{")[0].strip()
+                if stem and stem in kept_text:
+                    e["_used"] = True
+        rng = random.Random(args.seed + 1811)
+        names.rng = rng
     # Sequence: every type at least twice, no type twice in a row, combos unique.
     keys = [d["key"] for d in DOC_TYPES]
     seq = keys * 2 + rng.sample(keys, args.n - 2 * len(keys)) if args.n >= 2 * len(keys) else rng.sample(keys * 2, args.n)
@@ -744,6 +759,8 @@ def main():
 
     if replan:
         seq = [forced[d][0] for d in replan]
+    if extend:
+        seq = [e["key"] for e in extend]
     for n, key in enumerate(seq):
         dt = by_key[key]
         for _ in range(200):
@@ -753,14 +770,18 @@ def main():
             if replan:
                 _, structure, fa, lang = forced[replan[n]]
                 author = fa or author
+            if extend:
+                lang = extend[n]["lang"]
             combo = (key, structure, author, lang)
-            if combo not in combos or replan:
+            if combo not in combos or replan or extend:
                 break
         combos.add(combo)
         lang_left[lang] -= 1
         ddate = doc_date(rng)
         names.new_doc()
         band, (lo, hi) = rng.choice(LENGTHS[:2] if "SMS" in structure or "chat" in structure.lower() else LENGTHS)
+        if extend:
+            band, (lo, hi) = next(x for x in LENGTHS if x[0] == extend[n]["band"])
         if dt["key"] == "kindergarten":
             subj = subject_for(rng, names, ddate, "child", (1, 6))
         elif dt["key"] == "school_message":
@@ -775,6 +796,8 @@ def main():
             allowed = YOUNG_OK.get(dt["key"], ["young", "adult"] if dt["sector"] == "employment" else ["young", "adult", "elderly"])
             w = {"child": 8, "teen": 8, "young": 20, "adult": 48, "elderly": 16}
             subj = subject_for(rng, names, ddate, rng.choices(allowed, [w[a] for a in allowed])[0])
+        if extend and extend[n].get("age"):
+            subj = subject_for(rng, names, ddate, extend[n]["age"])
         subj["_work_doc"] = dt["sector"] == "employment"
         cast = [subj]
         for _ in range(rng.randint(1, 4)):
@@ -840,6 +863,10 @@ def main():
             if v and not any(x["text"] == v and x["type"] == t for x in values):
                 values.append({"type": t, "text": v, "note": note})
 
+        if extend:
+            chosen += [t for t in extend[n]["force"] if t not in chosen]
+            if "ADDRESS" in chosen:
+                chosen += [x for x in ("POSTAL_CODE", "LOCATION") if x not in chosen]
         chosen.sort(key=lambda t: 0 if t == "EMPLOYMENT" else 1)
         for t in chosen:
             coverage[t] += 1
@@ -999,7 +1026,7 @@ def main():
         if "OCR" in structure:
             noise = "OCR noise in the prose only (rn read as m, 0 as O, broken lines); the values stay exact"
         spec = {
-            "doc_id": replan[n] if replan else f"OPB-{n + 1:03d}",
+            "doc_id": replan[n] if replan else f"OPB-{n + 101:03d}" if extend else f"OPB-{n + 1:03d}",
             "language": {"nb": "nb (Bokmål)", "nn": "nn (Nynorsk)", "en": "en (English, in a Norwegian setting)"}[lang],
             "type": dt["title"],
             "structure": structure,
@@ -1019,6 +1046,8 @@ def main():
         }
         specs.append(spec)
 
+    if extend:
+        specs = list(existing) + specs
     if replan:
         new = {x["doc_id"]: x for x in specs}
         specs = [new.get(x["doc_id"], x) for x in existing]
