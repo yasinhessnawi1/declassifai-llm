@@ -493,7 +493,8 @@ def main() -> None:
     parser.add_argument("--gold", nargs="*", default=["data/gold_v2/batch_*_gold.jsonl", "data/gold2_v2/batch_*_gold.jsonl"])
     parser.add_argument("--slice", nargs="*", default=["data/slice_v2/batch_*_annotator1.jsonl", "data/slice2_v2/batch_*_annotator1.jsonl"])
     parser.add_argument("--benchmark", nargs="*", default=["data/synthetic/archive/bench_20261027_v1/benchmark_batch_*.jsonl",
-                                 "data/synthetic/archive/bench_20261027_v1_relabelled/benchmark_batch_*.jsonl"],
+                                 "data/synthetic/archive/bench_20261027_v1_relabelled/benchmark_batch_*.jsonl",
+                                 "/home/coder/data/opus_bench/final/gold_120.jsonl"],
                         help="benchmark documents to hold out (digest and near-duplicate); "
                              "files without text (run metadata) are skipped")
     parser.add_argument("--synthetic", nargs="*", default=[],
