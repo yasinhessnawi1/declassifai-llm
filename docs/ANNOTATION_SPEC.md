@@ -520,7 +520,7 @@ organisasjonsnummer 898358356` → FIELD_LABEL `organisasjonsnummer`, ORG_NUMBER
 adresse` → nothing (no value). `Oppsummering: Berg har gjeld` → no FIELD_LABEL.
 
 **B46 — A later mention of a labelled FINANCIAL fact spans the words that state it** (decided
-2026-11-07). When a document has stated a financial fact and labelled it (`gjeld på 700 000 NOK`,
+2026-11-07; extended 2026-11-20 by the owner to every tier C type and to mentions before the fact). When a document has stated a financial fact and labelled it (`gjeld på 700 000 NOK`,
 `utlegg i lønnen`), a later mention of the same fact still reveals it, and so it is tagged FINANCIAL
 as well. The span is the words that state the fact in that sentence, not the bare noun and not the
 sentence: `betalingsavtale for skulda`, `skulda er betalt`, `Betalingsavtale`, `Utlegget`. The
@@ -537,6 +537,20 @@ own span).
 - **Not a restatement:** a generic mention that states no fact of this person (`å skjule gjeld er
   et alvorlig lovbrudd`, `kravet til skikkethet`), the same word inside an earlier labelled span
   (nothing to add), or a word that refers to another type of fact.
+- **Every tier C type** (owner, 2026-11-20): the same rule applies to a restated HEALTH, CRIMINAL,
+  MEDICATION, IMMIGRATION_STATUS or other tier C fact (`Madoparen` after `står på Madopar 125 mg`),
+  typed by the fact.
+- **Mentions before the fact** (owner, 2026-11-20): a mention that comes before the labelled statement
+  in reading order — a heading, a subject line (`Sv: Betalingsavtale`), an earlier message in a
+  newest-first thread — is tagged the same way. It stays readable after redaction just like a later one.
+- **Subject in the span** (owner, 2026-11-20): `skulda er betalt` keeps its subject because the subject
+  noun itself carries the fact (`skulda`, `lånet`, `kravet`, `utlegget`). A subject that does not carry
+  the fact (a person, a pronoun, `vi`) and a leading `har` are cut as B1 says.
+- **Evaluative restatements** (owner, 2026-11-20): `økonomiske problemer` that restates a labelled debt
+  is FINANCIAL (this rule); with no labelled financial fact behind it, it is ECONOMIC_STATUS.
+- **Assessment paragraphs** (owner, 2026-11-20): under a heading such as `Mattilsynet vurderer det
+  slik:` the heading stays untagged (B6), and the case-specific restatements inside the paragraph
+  (what was found about this person's animals, this person's debt) are tagged by this rule.
 - Not mechanical: a restatement is found by reading, not by a word list, so it is not applied by
   `tools/field_labels.py`.
 
@@ -554,6 +568,16 @@ same boundary rules as the type (B1, B9); it is its own span next to the fact (B
   types the same way (`hjelpestønad`, `utvisningsvedtaket`).
 - **Negated or conditional mentions of a labelled fact** are tagged too when they still point at it
   (`depositumet er ikke innbetalt`, `dersom skulda ikke blir betalt`): the fact is readable from them.
+- **Warned sanctions** (owner, 2026-11-20): a warning of what may follow is tagged when it is tied to
+  this person's labelled fact (`dersom pålegget om å utbedre hundegården ikke følges, vil forholdet
+  bli politianmeldt`). A standard sanctions paragraph that any letter of the kind carries
+  (`Brudd på pålegg kan medføre tvangsmulkt eller politianmeldelse.`) is not tagged.
+- **Treatment after a labelled diagnosis** (owner, 2026-11-20): a named drug or dose is MEDICATION
+  (`står på Madopar 125 mg`); procedures, therapy, admissions and follow-up appointments are typed by
+  the fact (HEALTH: `operert i kneet`, `timane hos psykologen`).
+- **Benefits stated as income** (owner, 2026-11-20): `mottar 60 prosent uføretrygd`, `arbeidsavklaringspenger
+  på 21 000 kr i måneden` are FINANCIAL (see the FINANCIAL section); a benefit named only as a step,
+  with no income framing (`søkt om arbeidsavklaringspenger`), is typed by the fact.
 - **Only steps specific to the fact.** Generic case words are never tagged (`saken`, `vedtaket`,
   `behandlingen`, `klagen`, `møtet`), nor a step any case could have. When in doubt, ask: would a
   reader of the redacted document learn the sensitive fact from this words alone? If not, leave it.
