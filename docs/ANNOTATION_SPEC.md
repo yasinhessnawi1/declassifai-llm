@@ -975,6 +975,7 @@ Any explicit calendar date and/or clock time as printed in the source text — a
 - Date only, prose form with month name and year: `15. oktober 2023`, `22. september 2023`
 - ISO date: `2023-11-02` (when standalone, not part of a case-number suffix)
 - Compact multi-date prose expressions sharing one month/year, tagged as a single span: `15. og 22. september 2023`
+- **A period (owner ruling, 2026-11-22):** `2019 – 2022`, `aug 2008 – nå`, `03/2015 - 06/2018`. Each printed end is its own DATE_TIME span (`2019` **+** `2022`; `aug 2008`; `nå` is not a date). A bare year is a date here: it marks a point in the person's history. Both readings are correct, so a scorer accepts one span over the whole period as matching its ends. Labels for training use the two spans.
 
 #### Exclude
 - A bare year or ISO-date-shaped string that is structurally the prefix of a case number or fødselsnummer (`2018` inside `2018/45678`; `121270` inside `12127012345`) — tag the whole thing CASE_NUMBER or NATIONAL_ID only.
@@ -1860,6 +1861,7 @@ The name of an organisation that is a subject of the document — the entity und
 - The organisation in an `Org.nr.: NNNNNNNNN (Name)` parenthetical (`Vik's Bakeri AS`).
 - A subject organisation's name in running prose, including inside an EMPLOYMENT clause, where it nests: `daglig leder og eier av Larsen Sjømat AS` → EMPLOYMENT for the clause **+** ORGANIZATION `Larsen Sjømat AS`.
 - A congregation, school or farm in that subject slot, exactly as a company (B19): `Stavanger Menighetssenter`, `Gjøvik Naturbruksskole`, `Mo Gård`.
+- **CVs and job applications (owner ruling, 2026-11-22):** every employer and every school or university the person lists is ORGANIZATION (`Equinor`, `NTNU`): an organisation is an organisation. When it sits inside an EMPLOYMENT clause, it nests (`Systemutvikler i Equinor` → EMPLOYMENT for the clause **+** ORGANIZATION `Equinor`).
 
 #### Exclude
 - An organisation that appears only incidentally — the reporter's own employer, a neighbour's workplace (B19, B26).
@@ -2153,6 +2155,7 @@ the place where something happened or where someone is.
 - The place name in a `Poststed:` field, after the postal code: `Poststed: 4046 Hafrsfjord` → POSTAL_CODE `4046` **+** LOCATION `Hafrsfjord`. This replaces the 17-type rule that left the city untagged.
 - The city or place inside an ADDRESS value, nested: `Industriveien 22, 4046 Hafrsfjord` → ADDRESS for the whole **+** POSTAL_CODE `4046` **+** LOCATION `Hafrsfjord`. Same reasoning as POSTAL_CODE's nesting: the parts are retrievable on their own.
 - A place named in prose: `bor i Drøbak`, `flyttet fra Bergen`, `hytte i Valdres`, `reiste til Spania`.
+- **The place of an employer or school in a CV line (owner ruling, 2026-11-22):** `Equinor, Stavanger` → ORGANIZATION `Equinor` **+** LOCATION `Stavanger`. It is where the person worked or studied.
 - A public institution or venue named as a place: `innlagt på Haukeland universitetssykehus`, `ble tatt med til Stavanger politistasjon`, `bor på Solgløtt sykehjem`, `asylmottaket i Hobøl`. Where the place sits inside a clause of another type, it nests (`innlagt på Haukeland universitetssykehus` → HEALTH for the clause + LOCATION `Haukeland universitetssykehus`).
 
 #### Exclude
