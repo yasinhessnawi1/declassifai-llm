@@ -1867,6 +1867,7 @@ The name of an organisation that is a subject of the document — the entity und
 - A congregation, school or farm in that subject slot, exactly as a company (B19): `Stavanger Menighetssenter`, `Gjøvik Naturbruksskole`, `Mo Gård`.
 - **CVs and job applications (owner ruling, 2026-11-22):** every employer and every school or university the person lists is ORGANIZATION (`Equinor`, `NTNU`): an organisation is an organisation. When it sits inside an EMPLOYMENT clause, it nests (`Systemutvikler i Equinor` → EMPLOYMENT for the clause **+** ORGANIZATION `Equinor`).
 - **Clients and course providers in a CV (owner ruling, 2026-11-24):** a client the person worked for (`Kunder: DNB, Telenor`) and a provider of a course or certificate the person took are ORGANIZATION, as employers and schools are.
+- **An organisation and its unit (owner ruling, 2026-11-24):** in `<organisation>, <unit>` (`DNB, Stavanger Utvikling`, `Oslo kommune, Bymiljøetaten`, `Universitetet i Oslo, Institutt for informatikk`) the organisation and the unit are two ORGANIZATION spans, split at the comma; the comma and any other punctuation between them is in neither span. The unit is labelled because a unit name can identify a workplace.
 
 #### Exclude
 - An organisation that appears only incidentally — the reporter's own employer, a neighbour's workplace (B19, B26).
