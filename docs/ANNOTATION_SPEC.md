@@ -437,6 +437,9 @@ agency's website, a company site or a public page (`www.mattilsynet.no`, a shop'
 not tagged, the same test as SOCIAL_MEDIA. The test is whether the string, read alone, points
 to a particular individual. This narrows the wording in `data/synthetic/taxonomy.json` (an
 address tied to an organisation or a piece of evidence), which this document overrides.
+**Owner ruling, 2026-11-24:** a person's profile on a platform (`linkedin.com/in/kari-nordmann`,
+`github.com/knordmann`) is SOCIAL_MEDIA, never URL, with or without `https://` or `www.`. URL is
+kept for a personal site that is not a platform profile (`karinordmann.no`).
 
 **B43 — An organisation number written with `MVA` is TAX_ID** (decided 2026-10-27).
 `963931972 MVA` is the VAT registration, a tax identifier, and is tagged as printed, `MVA`
@@ -1809,6 +1812,7 @@ EMPLOYMENT is any span identifying a named person's occupation, job title, profe
 - Workplace-condition statements about the subject's own business: `Flere ansatte har sluttet den siste tiden` (staff turnover at the subject's workplace).
 - `forretningspartner` (business partner) — always EMPLOYMENT, never FAMILY_RELATION; a generic `partner` with no "forretnings-" prefix is out of scope for this cluster.
 - Farm/business operator role nouns: `gårdbruker` (farmer).
+- **Board and volunteer roles in a CV or list (owner ruling, 2026-11-24):** `styreleder`, `kasserer`, `styremedlem i Hovden IL`, `frivillig trener` are EMPLOYMENT, as a job title is; a named organisation in it nests as ORGANIZATION.
 
 #### Exclude
 - Full personal names, even with a professional honorific (`Dr. Astrid Sæther`, `Dr. Per Hansen`) — the name itself is PERSON; only the title/role text is EMPLOYMENT. If "Dr." appears with an attached role clause ("Dr. Astrid Sæther, veterinær ved..."), tag only `veterinær ved...` as EMPLOYMENT.
@@ -1862,6 +1866,7 @@ The name of an organisation that is a subject of the document — the entity und
 - A subject organisation's name in running prose, including inside an EMPLOYMENT clause, where it nests: `daglig leder og eier av Larsen Sjømat AS` → EMPLOYMENT for the clause **+** ORGANIZATION `Larsen Sjømat AS`.
 - A congregation, school or farm in that subject slot, exactly as a company (B19): `Stavanger Menighetssenter`, `Gjøvik Naturbruksskole`, `Mo Gård`.
 - **CVs and job applications (owner ruling, 2026-11-22):** every employer and every school or university the person lists is ORGANIZATION (`Equinor`, `NTNU`): an organisation is an organisation. When it sits inside an EMPLOYMENT clause, it nests (`Systemutvikler i Equinor` → EMPLOYMENT for the clause **+** ORGANIZATION `Equinor`).
+- **Clients and course providers in a CV (owner ruling, 2026-11-24):** a client the person worked for (`Kunder: DNB, Telenor`) and a provider of a course or certificate the person took are ORGANIZATION, as employers and schools are.
 
 #### Exclude
 - An organisation that appears only incidentally — the reporter's own employer, a neighbour's workplace (B19, B26).
@@ -2254,6 +2259,7 @@ A clause where a person's age is itself the sensitive fact — vulnerability or 
 
 ### ACADEMIC_RECORD
 A named person's educational credential, grade or enrolment at an institution: `fullført bachelorgrad i sykepleie ved OsloMet`, `skulket videregående skole flere ganger`. Full clause per B12's style, with a leading `har` cut (B1). A trained occupation answering the template's occupation question (`utdannet sykepleier`, B26) stays EMPLOYMENT — it states the person's role, not their record. A professional licence number is MEDICAL_LICENSE.
+- **CVs and job applications (owner ruling, 2026-11-24):** every degree, course and certificate the person lists is ACADEMIC_RECORD: the line's credential words (`Bachelor i informatikk`, `Kurs i prosjektledelse`, `Sertifisert Scrum Master`). The school or course provider in it nests as ORGANIZATION, its place as LOCATION, and its dates as DATE_TIME by the period rule.
 
 ### BIOMETRIC_DATA (Art. 9)
 A clause disclosing biometric data used to identify a person: `avga fingeravtrykk`, `identifisert ved hjelp av ansiktsgjenkjenning`, `DNA-profil registrert i politiets register` when it is used as an identification method. Full clause per B1, B2 and B9. A physical description is not biometric data. Photographs and video are not tagged — IDENTIFIABLE_IMAGE remains cut.
