@@ -306,7 +306,7 @@ inspected or reported on, or the workplace of a named person who is themselves a
 (Under the 17-type spec this was EMPLOYMENT; v2 has a type for it.)
 The test is the organisation's role in the document, not whether a human owner happens to
 be named. A company that appears only incidentally — the reporter's own employer, a
-neighbour's workplace — is not tagged, because it is not what the document is about.
+neighbour's workplace — was not tagged under this rule; **superseded by the owner ruling of 2026-11-27 (ORGANIZATION section): such an organisation is now ORGANIZATION.**
 Measured across the gold set, organisations in a subject slot are tagged 37 times and left
 untagged 3. An earlier revision of this rule required a named **principal** (owner,
 innehaver, daglig leder); that was inferred from too small a sample and contradicted by
@@ -1869,9 +1869,10 @@ The name of an organisation that is a subject of the document — the entity und
 - **Clients and course providers in a CV (owner ruling, 2026-11-24):** a client the person worked for (`Kunder: DNB, Telenor`) and a provider of a course or certificate the person took are ORGANIZATION, as employers and schools are.
 - **An organisation and its unit (owner ruling, 2026-11-24):** in `<organisation>, <unit>` (`DNB, Stavanger Utvikling`, `Oslo kommune, Bymiljøetaten`, `Universitetet i Oslo, Institutt for informatikk`) the organisation and the unit are two ORGANIZATION spans, split at the comma; the comma and any other punctuation between them is in neither span. The unit is labelled because a unit name can identify a workplace.
 - **Employers applied to (owner ruling, 2026-11-27):** the employer a person applies to in a job application or cover letter is ORGANIZATION, as a past employer is.
+- **Organisations named in passing (owner ruling, 2026-11-27):** a named organisation is ORGANIZATION also when it only appears in passing (`vi kjøpte fôret hos Felleskjøpet`, the reporter's own employer, a neighbour's workplace), not only when it is a subject of the document. This replaces B19's exclusion of incidental organisations. Authorities acting as authorities and a bank or creditor as a financial counterparty keep their own rules below.
 
 #### Exclude
-- An organisation that appears only incidentally — the reporter's own employer, a neighbour's workplace (B19, B26).
+- ~~An organisation that appears only incidentally — the reporter's own employer, a neighbour's workplace (B19, B26).~~ Superseded by the owner ruling of 2026-11-27 above: tagged ORGANIZATION.
 - A bank or creditor named as a financial counterparty — FINANCIAL (`gjeld til Santander Consumer Bank`).
 - Authorities acting as authorities: `Mattilsynet`, `politiet`, `NAV`, `Oslo tingrett`.
 - A placeholder in the field: `Privatperson`, `Ukjent`, `N/A`.
