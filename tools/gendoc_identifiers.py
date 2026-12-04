@@ -66,7 +66,7 @@ class Identifier:
 def _luhn_check_digit(digits: str) -> int:
     """Return the Luhn check digit for a string of digits (excluding it)."""
     total = 0
-    parity = len(digits) % 2
+    parity = (len(digits) + 1) % 2
     for i, ch in enumerate(digits):
         d = int(ch)
         if i % 2 == parity:
