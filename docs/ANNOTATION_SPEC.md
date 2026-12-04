@@ -306,7 +306,7 @@ inspected or reported on, or the workplace of a named person who is themselves a
 (Under the 17-type spec this was EMPLOYMENT; v2 has a type for it.)
 The test is the organisation's role in the document, not whether a human owner happens to
 be named. A company that appears only incidentally — the reporter's own employer, a
-neighbour's workplace — is not tagged, because it is not what the document is about.
+neighbour's workplace — was not tagged under this rule; **superseded by the owner ruling of 2026-11-27 (ORGANIZATION section): such an organisation is now ORGANIZATION.**
 Measured across the gold set, organisations in a subject slot are tagged 37 times and left
 untagged 3. An earlier revision of this rule required a named **principal** (owner,
 innehaver, daglig leder); that was inferred from too small a sample and contradicted by
@@ -437,6 +437,9 @@ agency's website, a company site or a public page (`www.mattilsynet.no`, a shop'
 not tagged, the same test as SOCIAL_MEDIA. The test is whether the string, read alone, points
 to a particular individual. This narrows the wording in `data/synthetic/taxonomy.json` (an
 address tied to an organisation or a piece of evidence), which this document overrides.
+**Owner ruling, 2026-11-24:** a person's profile on a platform (`linkedin.com/in/kari-nordmann`,
+`github.com/knordmann`) is SOCIAL_MEDIA, never URL, with or without `https://` or `www.`. URL is
+kept for a personal site that is not a platform profile (`karinordmann.no`).
 
 **B43 — An organisation number written with `MVA` is TAX_ID** (decided 2026-10-27).
 `963931972 MVA` is the VAT registration, a tax identifier, and is tagged as printed, `MVA`
@@ -520,7 +523,7 @@ organisasjonsnummer 898358356` → FIELD_LABEL `organisasjonsnummer`, ORG_NUMBER
 adresse` → nothing (no value). `Oppsummering: Berg har gjeld` → no FIELD_LABEL.
 
 **B46 — A later mention of a labelled FINANCIAL fact spans the words that state it** (decided
-2026-11-07). When a document has stated a financial fact and labelled it (`gjeld på 700 000 NOK`,
+2026-11-07; extended 2026-11-20 by the owner to every tier C type and to mentions before the fact). When a document has stated a financial fact and labelled it (`gjeld på 700 000 NOK`,
 `utlegg i lønnen`), a later mention of the same fact still reveals it, and so it is tagged FINANCIAL
 as well. The span is the words that state the fact in that sentence, not the bare noun and not the
 sentence: `betalingsavtale for skulda`, `skulda er betalt`, `Betalingsavtale`, `Utlegget`. The
@@ -537,6 +540,20 @@ own span).
 - **Not a restatement:** a generic mention that states no fact of this person (`å skjule gjeld er
   et alvorlig lovbrudd`, `kravet til skikkethet`), the same word inside an earlier labelled span
   (nothing to add), or a word that refers to another type of fact.
+- **Every tier C type** (owner, 2026-11-20): the same rule applies to a restated HEALTH, CRIMINAL,
+  MEDICATION, IMMIGRATION_STATUS or other tier C fact (`Madoparen` after `står på Madopar 125 mg`),
+  typed by the fact.
+- **Mentions before the fact** (owner, 2026-11-20): a mention that comes before the labelled statement
+  in reading order — a heading, a subject line (`Sv: Betalingsavtale`), an earlier message in a
+  newest-first thread — is tagged the same way. It stays readable after redaction just like a later one.
+- **Subject in the span** (owner, 2026-11-20): `skulda er betalt` keeps its subject because the subject
+  noun itself carries the fact (`skulda`, `lånet`, `kravet`, `utlegget`). A subject that does not carry
+  the fact (a person, a pronoun, `vi`) and a leading `har` are cut as B1 says.
+- **Evaluative restatements** (owner, 2026-11-20): `økonomiske problemer` that restates a labelled debt
+  is FINANCIAL (this rule); with no labelled financial fact behind it, it is ECONOMIC_STATUS.
+- **Assessment paragraphs** (owner, 2026-11-20): under a heading such as `Mattilsynet vurderer det
+  slik:` the heading stays untagged (B6), and the case-specific restatements inside the paragraph
+  (what was found about this person's animals, this person's debt) are tagged by this rule.
 - Not mechanical: a restatement is found by reading, not by a word list, so it is not applied by
   `tools/field_labels.py`.
 
@@ -554,6 +571,16 @@ same boundary rules as the type (B1, B9); it is its own span next to the fact (B
   types the same way (`hjelpestønad`, `utvisningsvedtaket`).
 - **Negated or conditional mentions of a labelled fact** are tagged too when they still point at it
   (`depositumet er ikke innbetalt`, `dersom skulda ikke blir betalt`): the fact is readable from them.
+- **Warned sanctions** (owner, 2026-11-20): a warning of what may follow is tagged when it is tied to
+  this person's labelled fact (`dersom pålegget om å utbedre hundegården ikke følges, vil forholdet
+  bli politianmeldt`). A standard sanctions paragraph that any letter of the kind carries
+  (`Brudd på pålegg kan medføre tvangsmulkt eller politianmeldelse.`) is not tagged.
+- **Treatment after a labelled diagnosis** (owner, 2026-11-20): a named drug or dose is MEDICATION
+  (`står på Madopar 125 mg`); procedures, therapy, admissions and follow-up appointments are typed by
+  the fact (HEALTH: `operert i kneet`, `timane hos psykologen`).
+- **Benefits stated as income** (owner, 2026-11-20): `mottar 60 prosent uføretrygd`, `arbeidsavklaringspenger
+  på 21 000 kr i måneden` are FINANCIAL (see the FINANCIAL section); a benefit named only as a step,
+  with no income framing (`søkt om arbeidsavklaringspenger`), is typed by the fact.
 - **Only steps specific to the fact.** Generic case words are never tagged (`saken`, `vedtaket`,
   `behandlingen`, `klagen`, `møtet`), nor a step any case could have. When in doubt, ask: would a
   reader of the redacted document learn the sensitive fact from this words alone? If not, leave it.
@@ -951,6 +978,7 @@ Any explicit calendar date and/or clock time as printed in the source text — a
 - Date only, prose form with month name and year: `15. oktober 2023`, `22. september 2023`
 - ISO date: `2023-11-02` (when standalone, not part of a case-number suffix)
 - Compact multi-date prose expressions sharing one month/year, tagged as a single span: `15. og 22. september 2023`
+- **A period (owner ruling, 2026-11-22):** `2019 – 2022`, `aug 2008 – nå`, `03/2015 - 06/2018`. Each printed end is its own DATE_TIME span (`2019` **+** `2022`; `aug 2008`; `nå` is not a date). A bare year is a date here: it marks a point in the person's history. Both readings are correct, so a scorer accepts one span over the whole period as matching its ends. Labels for training use the two spans.
 
 #### Exclude
 - A bare year or ISO-date-shaped string that is structurally the prefix of a case number or fødselsnummer (`2018` inside `2018/45678`; `121270` inside `12127012345`) — tag the whole thing CASE_NUMBER or NATIONAL_ID only.
@@ -1784,6 +1812,7 @@ EMPLOYMENT is any span identifying a named person's occupation, job title, profe
 - Workplace-condition statements about the subject's own business: `Flere ansatte har sluttet den siste tiden` (staff turnover at the subject's workplace).
 - `forretningspartner` (business partner) — always EMPLOYMENT, never FAMILY_RELATION; a generic `partner` with no "forretnings-" prefix is out of scope for this cluster.
 - Farm/business operator role nouns: `gårdbruker` (farmer).
+- **Board and volunteer roles in a CV or list (owner ruling, 2026-11-24):** `styreleder`, `kasserer`, `styremedlem i Hovden IL`, `frivillig trener` are EMPLOYMENT, as a job title is; a named organisation in it nests as ORGANIZATION.
 
 #### Exclude
 - Full personal names, even with a professional honorific (`Dr. Astrid Sæther`, `Dr. Per Hansen`) — the name itself is PERSON; only the title/role text is EMPLOYMENT. If "Dr." appears with an attached role clause ("Dr. Astrid Sæther, veterinær ved..."), tag only `veterinær ved...` as EMPLOYMENT.
@@ -1836,9 +1865,14 @@ The name of an organisation that is a subject of the document — the entity und
 - The organisation in an `Org.nr.: NNNNNNNNN (Name)` parenthetical (`Vik's Bakeri AS`).
 - A subject organisation's name in running prose, including inside an EMPLOYMENT clause, where it nests: `daglig leder og eier av Larsen Sjømat AS` → EMPLOYMENT for the clause **+** ORGANIZATION `Larsen Sjømat AS`.
 - A congregation, school or farm in that subject slot, exactly as a company (B19): `Stavanger Menighetssenter`, `Gjøvik Naturbruksskole`, `Mo Gård`.
+- **CVs and job applications (owner ruling, 2026-11-22):** every employer and every school or university the person lists is ORGANIZATION (`Equinor`, `NTNU`): an organisation is an organisation. When it sits inside an EMPLOYMENT clause, it nests (`Systemutvikler i Equinor` → EMPLOYMENT for the clause **+** ORGANIZATION `Equinor`).
+- **Clients and course providers in a CV (owner ruling, 2026-11-24):** a client the person worked for (`Kunder: DNB, Telenor`) and a provider of a course or certificate the person took are ORGANIZATION, as employers and schools are.
+- **An organisation and its unit (owner ruling, 2026-11-24):** in `<organisation>, <unit>` (`DNB, Stavanger Utvikling`, `Oslo kommune, Bymiljøetaten`, `Universitetet i Oslo, Institutt for informatikk`) the organisation and the unit are two ORGANIZATION spans, split at the comma; the comma and any other punctuation between them is in neither span. The unit is labelled because a unit name can identify a workplace.
+- **Employers applied to (owner ruling, 2026-11-27):** the employer a person applies to in a job application or cover letter is ORGANIZATION, as a past employer is.
+- **Organisations named in passing (owner ruling, 2026-11-27):** a named organisation is ORGANIZATION also when it only appears in passing (`vi kjøpte fôret hos Felleskjøpet`, the reporter's own employer, a neighbour's workplace), not only when it is a subject of the document. This replaces B19's exclusion of incidental organisations. Authorities acting as authorities and a bank or creditor as a financial counterparty keep their own rules below.
 
 #### Exclude
-- An organisation that appears only incidentally — the reporter's own employer, a neighbour's workplace (B19, B26).
+- ~~An organisation that appears only incidentally — the reporter's own employer, a neighbour's workplace (B19, B26).~~ Superseded by the owner ruling of 2026-11-27 above: tagged ORGANIZATION.
 - A bank or creditor named as a financial counterparty — FINANCIAL (`gjeld til Santander Consumer Bank`).
 - Authorities acting as authorities: `Mattilsynet`, `politiet`, `NAV`, `Oslo tingrett`.
 - A placeholder in the field: `Privatperson`, `Ukjent`, `N/A`.
@@ -2129,6 +2163,7 @@ the place where something happened or where someone is.
 - The place name in a `Poststed:` field, after the postal code: `Poststed: 4046 Hafrsfjord` → POSTAL_CODE `4046` **+** LOCATION `Hafrsfjord`. This replaces the 17-type rule that left the city untagged.
 - The city or place inside an ADDRESS value, nested: `Industriveien 22, 4046 Hafrsfjord` → ADDRESS for the whole **+** POSTAL_CODE `4046` **+** LOCATION `Hafrsfjord`. Same reasoning as POSTAL_CODE's nesting: the parts are retrievable on their own.
 - A place named in prose: `bor i Drøbak`, `flyttet fra Bergen`, `hytte i Valdres`, `reiste til Spania`.
+- **The place of an employer or school in a CV line (owner ruling, 2026-11-22):** `Equinor, Stavanger` → ORGANIZATION `Equinor` **+** LOCATION `Stavanger`. It is where the person worked or studied.
 - A public institution or venue named as a place: `innlagt på Haukeland universitetssykehus`, `ble tatt med til Stavanger politistasjon`, `bor på Solgløtt sykehjem`, `asylmottaket i Hobøl`. Where the place sits inside a clause of another type, it nests (`innlagt på Haukeland universitetssykehus` → HEALTH for the clause + LOCATION `Haukeland universitetssykehus`).
 
 #### Exclude
@@ -2227,6 +2262,7 @@ A clause where a person's age is itself the sensitive fact — vulnerability or 
 
 ### ACADEMIC_RECORD
 A named person's educational credential, grade or enrolment at an institution: `fullført bachelorgrad i sykepleie ved OsloMet`, `skulket videregående skole flere ganger`. Full clause per B12's style, with a leading `har` cut (B1). A trained occupation answering the template's occupation question (`utdannet sykepleier`, B26) stays EMPLOYMENT — it states the person's role, not their record. A professional licence number is MEDICAL_LICENSE.
+- **CVs and job applications (owner ruling, 2026-11-24):** every degree, course and certificate the person lists is ACADEMIC_RECORD: the line's credential words (`Bachelor i informatikk`, `Kurs i prosjektledelse`, `Sertifisert Scrum Master`). The school or course provider in it nests as ORGANIZATION, its place as LOCATION, and its dates as DATE_TIME by the period rule.
 
 ### BIOMETRIC_DATA (Art. 9)
 A clause disclosing biometric data used to identify a person: `avga fingeravtrykk`, `identifisert ved hjelp av ansiktsgjenkjenning`, `DNA-profil registrert i politiets register` when it is used as an identification method. Full clause per B1, B2 and B9. A physical description is not biometric data. Photographs and video are not tagged — IDENTIFIABLE_IMAGE remains cut.
